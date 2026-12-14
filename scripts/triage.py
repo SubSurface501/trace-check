@@ -1,0 +1,1250 @@
+#!/usr/bin/env python3
+"""Trace triage: the zero-token first pass of the free Trace skill.
+
+Scans a folder-based pipeline (any folder of inputs, scripts and outputs) for
+silent integration faults that only show when outputs meet:
+
+  C1  files referenced by data or docs that aren't on disk
+  C2  empty, half-written or unreadable outputs
+  C3  silence problems in audio (silent file, leading silence, long gaps)
+  C4  steps that never finished (crashed logs, start with no end, fallbacks)
+  C5  rows dropped between two tables that share an id column
+  C6  placeholders or unfilled template tokens left in outputs
+
+Every check reports one of five statuses: pass, defect, empty (nothing to
+measure), could_not_run (a tool or file was missing, so no verdict), question
+(no written rule; a person decides). Nothing is ever "pass" because a check
+didn't run.
+
+Read only. It writes nothing inside the folder it scans: the report goes to
+~/trace_reports/<folder>-<time>/ unless --out says otherwise. Standard
+library only; ffmpeg/ffprobe are used for audio when they are on PATH.
+
+Usage:
+  python triage.py <folder> [--focus <file>] [--changed] [--since-hours N]
+                            [--out <dir>] [--json] [--no-audio]
+"""
+from __future__ import annotations
+
+import argparse
+import array
+import csv
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import wave
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+
+VERSION = "0.1.0"
+PASS, DEFECT, EMPTY, CNR, QUESTION = "pass", "defect", "empty", "could_not_run", "question"
+LABEL = {PASS: "PASS", DEFECT: "DEFECT", EMPTY: "NOT MEASURED", CNR: "COULD NOT RUN", QUESTION: "QUESTION"}
+
+# Defaults. A user
+# overrides them with --rules <json> and each one that fires is listed under
+# "What I assumed" so the user can say yes or no.
+DEFAULTS = {
+    "lead_silence_s": 1.0,      # leading silence longer than this is a fault
+    "gap_s": 3.0,               # internal silence this long or longer is a fault
+    "silence_db": -45.0,        # what counts as silence
+    "trail_silence_s": 3.0,     # trailing silence this long is a question
+    "drop_max_share": 0.30,     # dropped ids above this share look like a filter by design
+    "overlap_min": 0.60,        # two tables count as one stream above this id overlap
+    "audio_max_files": 40,      # newest audio files measured; the rest are listed as not measured
+    "fallback_wav_max_s": 900,  # pure-Python silence scan limit when ffmpeg is missing
+}
+
+SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", "env",
+             ".idea", ".vscode", ".mypy_cache", ".pytest_cache", ".tox", "site-packages",
+             "_to_delete", ".trash", "versions", ".trace_check", "trace_reports", ".claude",
+             "history", "backup", "backups", "old", "_old", "deprecated", "obsolete"}
+AUDIO = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac", ".opus", ".aif", ".aiff"}
+VIDEO = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+IMAGE = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".tif", ".tiff", ".bmp"}
+DATA = {".json", ".jsonl", ".csv", ".tsv", ".yaml", ".yml", ".xml", ".srt", ".vtt", ".edl",
+        ".m3u", ".m3u8", ".ffconcat", ".toml"}
+DOCS = {".md", ".txt", ".html", ".htm", ".rst"}
+CODE = {".py", ".js", ".ts", ".mjs", ".cjs", ".sh", ".bat", ".ps1", ".cmd", ".r", ".rb", ".go"}
+OFFICE = {".pdf", ".docx", ".xlsx", ".pptx"}
+REF_EXT = AUDIO | VIDEO | IMAGE | DATA | DOCS | OFFICE
+TEMP_SUFFIX = {".tmp", ".part", ".partial", ".crdownload", ".download", ".temp"}
+EMPTY_OK = {"__init__.py", ".gitkeep", ".keep", "current", ".nojekyll", "py.typed", ".gitignore"}
+OUTPUT_DIR_NAMES = {"output", "outputs", "out", "build", "dist", "render", "renders", "export",
+                    "exports", "final", "deliver", "deliverables", "publish", "published", "results", "draft", "drafts"}
+KEY_NAMES = {"id", "#", "no", "line", "line_id", "lineid", "line #", "key", "slug", "row_id",
+             "cue", "cue_id", "shot", "shot_id", "scene", "scene_id", "item_id", "uid", "uuid",
+             "sku", "record_id", "email", "segment", "segment_id", "slot", "slot_id", "clip_id", "chunk_id"}
+TEXT_MAX = 3_000_000     # bytes read from one text file
+TABLE_MAX = 5_000_000
+MAX_FILES = 30_000
+
+
+# ---------------------------------------------------------------- results
+
+@dataclass
+class Finding:
+    check: str
+    status: str
+    title: str
+    wrong: str = ""          # 1. what's wrong (consequence, plain words)
+    how: str = ""            # 2. how I know: rule vs reality
+    connects: str = ""       # 3. how this connects (local pipeline map)
+    verify: str = ""         # 4. check it yourself (file, line, time, cell)
+    severity: int = 0        # higher = investigate first
+    files: list = field(default_factory=list)   # files the investigator should open
+    investigate: str = ""    # what the bounded investigation should settle
+    assumption: str = ""     # the rule this finding rests on, phrased for "What I assumed"
+
+    def card(self, i: int, n: int) -> str:
+        head = f"FINDING {i} of {n} · {LABEL[self.status]} · {self.check} {self.title}"
+        if self.status in (PASS,):
+            return head
+        lines = [head,
+                 f"1. What's wrong: {self.wrong}",
+                 f"2. How I know (rule vs reality): {self.how}",
+                 f"3. How this connects: {self.connects}",
+                 f"4. Check it yourself: {self.verify}"]
+        return "\n".join(lines)
+
+
+def rank(f: Finding) -> int:
+    base = {DEFECT: 300, CNR: 150, QUESTION: 100, EMPTY: 10, PASS: 0}[f.status]
+    return base + f.severity
+
+
+# ---------------------------------------------------------------- inventory
+
+class Folder:
+    def __init__(self, root: Path, opts):
+        self.root = root.resolve()
+        self.opts = opts
+        self.files: list[Path] = []
+        self.stats: dict[Path, tuple[int, float]] = {}
+        self.paths: set[str] = set()            # normalised paths of every file, for in-memory lookups
+        self.dirs: set[str] = set()
+        self.by_name: dict[str, list[Path]] = {}
+        self.truncated = False
+        self.scope: set[Path] | None = None   # None = whole folder
+        self._text: dict[Path, str | None] = {}
+        self.refs: dict[Path, list[tuple[int, str]]] = {}      # file -> [(line, ref)]
+        self.referrers: dict[str, list[tuple[Path, int]]] = {}  # basename -> [(file, line)]
+        self._walk()
+
+    def _walk(self):
+        for dp, dns, fns in os.walk(self.root):
+            dns[:] = [d for d in dns if d.lower() not in SKIP_DIRS and not d.startswith(".")]
+            self.dirs.add(self.key(Path(dp)))
+            for fn in fns:
+                p = Path(dp) / fn
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                self.files.append(p)
+                self.stats[p] = (st.st_size, st.st_mtime)
+                self.paths.add(self.key(p))
+                self.by_name.setdefault(fn.lower(), []).append(p)
+                if len(self.files) >= MAX_FILES:
+                    self.truncated = True
+                    return
+
+    @staticmethod
+    def key(p) -> str:
+        return os.path.normcase(os.path.normpath(str(p)))
+
+    def exists(self, p: Path) -> bool:
+        k = self.key(p)
+        if k in self.paths or k in self.dirs:
+            return True
+        try:
+            Path(k).relative_to(self.key(self.root))
+            return False                     # inside the folder and not in the inventory
+        except ValueError:
+            return Path(p).exists()          # outside the folder: ask the disk
+
+    def size(self, p: Path) -> int:
+        return self.stats.get(p, (0, 0))[0]
+
+    def mtime(self, p: Path) -> float:
+        return self.stats.get(p, (0, 0.0))[1]
+
+    def rel(self, p: Path) -> str:
+        try:
+            return str(Path(p).resolve().relative_to(self.root)).replace("\\", "/")
+        except ValueError:
+            return str(p)
+
+    def in_scope(self, p: Path) -> bool:
+        return self.scope is None or p.resolve() in self.scope
+
+    def text(self, p: Path) -> str | None:
+        if p not in self._text:
+            try:
+                with open(p, "rb") as fh:
+                    raw = fh.read(TEXT_MAX)
+                if b"\x00" in raw[:4096]:
+                    self._text[p] = None
+                else:
+                    self._text[p] = raw.decode("utf-8-sig", errors="replace")
+            except OSError:
+                self._text[p] = None
+        return self._text[p]
+
+    def ext(self, p: Path) -> str:
+        return p.suffix.lower()
+
+    def in_output_dir(self, p: Path) -> bool:
+        parts = [x.lower() for x in Path(self.rel(p)).parts[:-1]]
+        return any(x in OUTPUT_DIR_NAMES or x.endswith("_output") or x.endswith("_out") for x in parts)
+
+
+# ---------------------------------------------------------------- references
+
+QUOTED = re.compile(r"""["'`]([^"'`\n]{1,300})["'`]""")
+MDLINK = re.compile(r"\]\(([^)\s]{1,300})\)")
+BARE = re.compile(r"(?<![\w/\\.:-])((?:[A-Za-z]:[\\/])?[\w\-.\\/]*[\w\-]\.(?:%s))(?![\w])" %
+                  "|".join(sorted((e[1:] for e in REF_EXT), key=len, reverse=True)), re.I)
+BAD_REF = re.compile(r"[{}*?$%<>|]|://|^mailto:|^#|^data:")
+
+
+def extract_refs(text: str) -> list[tuple[int, str]]:
+    out = []
+    in_fence = False
+    for i, line in enumerate(text.splitlines(), 1):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        cands = set()
+        for m in QUOTED.finditer(line):
+            cands.add(m.group(1).strip())
+        for m in MDLINK.finditer(line):
+            cands.add(m.group(1).split("#")[0].strip())
+        for m in BARE.finditer(line):
+            cands.add(m.group(1).strip())
+        for c in cands:
+            if not c or BAD_REF.search(c):
+                continue
+            if " " in c and "/" not in c and "\\" not in c:
+                continue                     # a phrase that ends in a file name, not a path
+            if Path(c.replace("\\", "/")).suffix.lower() not in REF_EXT:
+                continue
+            if len(Path(c.replace("\\", "/")).name) < 5:    # ".md", "a.b" and similar
+                continue
+            out.append((i, c))
+    return out
+
+
+def index_refs(f: Folder):
+    for p in f.files:
+        e = f.ext(p)
+        if (e not in DATA and e not in DOCS) or e in (".jsonl", ".srt", ".vtt") or LOG_NAMES.search(p.name.lower()):
+            continue                         # logs record history; they aren't a contract for what exists now
+        if f.size(p) > TEXT_MAX:
+            continue
+        t = f.text(p)
+        if not t:
+            continue
+        refs = extract_refs(t)
+        if refs:
+            f.refs[p] = refs
+            for line, r in refs:
+                f.referrers.setdefault(Path(r.replace("\\", "/")).name.lower(), []).append((p, line))
+
+
+def resolve(f: Folder, src: Path, ref: str) -> tuple[str, Path | None]:
+    """'ok', 'elsewhere' (only found by name), 'foreign' (absolute path on another
+    machine or OS, can't verify), or 'missing'."""
+    r = ref.replace("\\", "/")
+    is_win_abs = bool(re.match(r"^[A-Za-z]:/", r))
+    if is_win_abs and os.name != "nt":
+        return "foreign", None
+    pr = Path(r)
+    if pr.is_absolute() or is_win_abs:
+        if f.exists(pr):
+            return "ok", pr
+        if r.startswith("/") and not is_win_abs and f.exists(f.root / r.lstrip("/")):
+            return "ok", f.root / r.lstrip("/")      # "/sub/file" written relative to the project root
+        try:
+            pr.resolve().relative_to(f.root)
+            inside = True
+        except ValueError:
+            inside = False
+        if not inside:
+            return ("elsewhere", None) if pr.name.lower() in f.by_name else ("missing_abs", None)
+    else:
+        d = src.parent
+        while True:
+            if f.exists(d / pr):
+                return "ok", d / pr
+            if d == f.root or f.root not in d.parents:
+                break
+            d = d.parent
+        if f.exists(f.root / pr):
+            return "ok", f.root / pr
+    if pr.name.lower() in f.by_name:
+        return "elsewhere", f.by_name[pr.name.lower()][0]
+    return "missing", None
+
+
+def c1_missing_refs(f: Folder) -> list[Finding]:
+    out = []
+    n_refs = 0
+    for src, refs in f.refs.items():
+        if not f.in_scope(src) and not any(f.in_scope(x) for x in _ref_targets(f, src, refs)):
+            continue
+        missing, abs_missing = [], []
+        for line, ref in refs:
+            n_refs += 1
+            st, _ = resolve(f, src, ref)
+            if st == "missing":
+                missing.append((line, ref))
+            elif st == "missing_abs":
+                abs_missing.append((line, ref))
+        miss = missing + abs_missing
+        if not miss:
+            continue
+        if len(refs) >= 10 and len(miss) > 0.5 * len(refs):
+            out.append(Finding("C1", QUESTION, "file describes another folder",
+                wrong=f"{f.rel(src)} names {len(refs)} files and {len(miss)} of them aren't here. It was probably copied from another machine "
+                      "or folder, or it describes a layout that has since moved. Steps that read it will miss most of what it names.",
+                how=f"No written rule says where these files should be. Reality: {len(refs) - len(miss)} of {len(refs)} found; first missing: line {miss[0][0]}: {miss[0][1]}.",
+                connects=f"{f.rel(src)} → {len(refs)} named files.",
+                verify=f"Open {f.rel(src)} at line {miss[0][0]}.", severity=15, files=[f.rel(src)],
+                assumption=f"{f.rel(src)} describes this folder, not a copy of another one."))
+            continue
+        structured = f.ext(src) in DATA
+        status = DEFECT if (structured or f.in_output_dir(src)) else QUESTION
+        media = [m for m in miss if Path(m[1].replace("\\", "/")).suffix.lower() in AUDIO | VIDEO | IMAGE]
+        ex = "; ".join(f"line {l}: {r}" for l, r in miss[:4]) + (f"; and {len(miss) - 4} more" if len(miss) > 4 else "")
+        users = sorted({f.rel(p) for p, _ in f.referrers.get(src.name.lower(), [])})[:3]
+        out.append(Finding(
+            "C1", status, f"{len(miss)} referenced file{'s' if len(miss) != 1 else ''} not on disk",
+            wrong=(f"{f.rel(src)} points to {len(miss)} file{'s' if len(miss) != 1 else ''} that "
+                   f"{'are' if len(miss) != 1 else 'is'} nowhere in the folder"
+                   + (f" ({len(media)} of them media), so whatever reads it will play, show or join nothing there." if media else
+                      ", so whatever reads it gets nothing there.")
+                   + (" Some are absolute paths that don't exist on this machine." if abs_missing else "")),
+            how=(f"Rule: a file named in {'a data file' if structured else 'a document'} should exist. "
+                 f"Reality: not found next to it, at the folder root, or anywhere by name. {ex}."),
+            connects=(f"{f.rel(src)} → {Path(miss[0][1].replace(chr(92), '/')).name}"
+                      + (f"; {f.rel(src)} is itself named in {', '.join(users)}." if users else ".")),
+            verify=f"Open {f.rel(src)} at line {miss[0][0]} and look for {Path(miss[0][1].replace(chr(92), '/')).name} in the folder.",
+            severity=(60 if media else 40) + min(len(miss), 20) + (10 if structured else 0),
+            files=[f.rel(src)],
+            investigate=("Find which step writes the missing file(s) (search code for the name) and whether it ran, "
+                         "failed, or wrote under another name or folder."),
+            assumption=f"Every file named in {f.rel(src)} should exist in the folder." ))
+    if not out:
+        if n_refs == 0:
+            return [Finding("C1", EMPTY, "referenced files", wrong="Not measured: no data file or document here names another file.")]
+        return [Finding("C1", PASS, f"referenced files ({n_refs} checked)")]
+    return out
+
+
+def _ref_targets(f: Folder, src: Path, refs):
+    for _, r in refs:
+        st, p = resolve(f, src, r)
+        if p is not None:
+            yield p.resolve()
+
+
+# ---------------------------------------------------------------- empty / half-written
+
+def c2_empty_partial(f: Folder) -> list[Finding]:
+    out = []
+    checked = 0
+    for p in f.files:
+        if not f.in_scope(p):
+            continue
+        e = f.ext(p)
+        name = p.name.lower()
+        try:
+            size = f.size(p)
+        except OSError:
+            continue
+        if e in TEMP_SUFFIX or name.endswith("~"):
+            out.append(_c2(f, p, "half-written file left behind",
+                           f"{p.name} is a leftover temp file: a write stopped halfway, so the real output may be missing or stale.",
+                           f"Rule: a finished step leaves no {e or '~'} files. Reality: {f.rel(p)} ({size} bytes).", 70,
+                           assumption=f"A leftover {e or '~'} file means a write didn't finish."))
+            continue
+        if e not in DATA | DOCS | AUDIO | VIDEO | IMAGE | OFFICE:
+            continue
+        checked += 1
+        if size == 0 and name not in EMPTY_OK:
+            out.append(_c2(f, p, "empty file", f"{p.name} is 0 bytes; any step that reads it gets nothing.",
+                           f"Rule: an output holds content. Reality: {f.rel(p)} is 0 bytes.", 75))
+            continue
+        if e in AUDIO | VIDEO | IMAGE and 0 < size < 200 and e != ".svg":
+            out.append(_c2(f, p, "media file too small to be real",
+                           f"{p.name} is {size} bytes, too small to hold real {('audio' if e in AUDIO else 'video' if e in VIDEO else 'image')}: likely a stub or a failed render.",
+                           f"Rule: a media output holds more than a header. Reality: {size} bytes.", 70))
+            continue
+        if e == ".wav" and size >= 200:
+            try:
+                with wave.open(str(p), "rb") as w:
+                    if w.getnframes() == 0:
+                        out.append(_c2(f, p, "audio with no samples",
+                                       f"{p.name} has a header but no audio.",
+                                       "Rule: an audio output holds samples. Reality: 0 frames in the WAV header.", 75))
+            except (wave.Error, EOFError):
+                pass   # non-PCM WAV; C3 decodes it with ffmpeg
+            except OSError:
+                pass
+        if size > TABLE_MAX:
+            continue
+        if e == ".json":
+            t = f.text(p)
+            if t is None:
+                continue
+            try:
+                json.loads(t)
+            except json.JSONDecodeError as ex:
+                trunc = ex.pos >= len(t.rstrip()) - 1
+                out.append(_c2(f, p, "JSON that doesn't parse",
+                               f"{p.name} isn't valid JSON{' (it stops partway, like a write that was cut off)' if trunc else ''}; the next step will crash or skip it.",
+                               f"Rule: a .json file parses. Reality: {ex.msg} (line {ex.lineno}, column {ex.colno}).", 72,
+                               verify=f"Open {f.rel(p)} at line {ex.lineno}."))
+        elif e == ".jsonl":
+            t = f.text(p) or ""
+            for i, line in enumerate(t.splitlines(), 1):
+                if not line.strip():
+                    continue
+                try:
+                    json.loads(line)
+                except json.JSONDecodeError as ex:
+                    out.append(_c2(f, p, "JSON Lines file with a broken line",
+                                   f"Line {i} of {p.name} isn't valid JSON; readers will crash or drop it.",
+                                   f"Rule: every line of a .jsonl file parses. Reality: line {i}: {ex.msg}.", 55,
+                                   verify=f"Open {f.rel(p)} at line {i}."))
+                    break
+        elif e in (".csv", ".tsv"):
+            t = f.text(p)
+            if t is None:
+                continue
+            try:
+                rows = list(csv.reader(io.StringIO(t), delimiter="\t" if e == ".tsv" else _sniff(t)))
+            except csv.Error as ex:
+                out.append(_c2(f, p, "table that doesn't parse", f"{p.name} can't be read as a table.",
+                               f"Rule: a .csv parses. Reality: {ex}.", 60))
+                continue
+            rows = [r for r in rows if any(c.strip() for c in r)]
+            if len(rows) == 1:
+                out.append(_c2(f, p, "table with headers and no rows",
+                               f"{p.name} has column names but no data, so every step after it works on nothing.",
+                               f"Rule: an output table holds rows. Reality: header only ({len(rows[0])} columns).",
+                               45 if f.in_output_dir(p) else 25, status=DEFECT if f.in_output_dir(p) else QUESTION))
+            elif len(rows) > 1:
+                width = len(rows[0])
+                bad = [(i + 1, len(r)) for i, r in enumerate(rows[1:], 1) if len(r) != width]
+                if bad and len(bad) <= max(3, len(rows) // 2):
+                    ln, n = bad[0]
+                    out.append(_c2(f, p, "rows with the wrong number of columns",
+                                   f"{len(bad)} row{'s' if len(bad) != 1 else ''} in {p.name} {'have' if len(bad) != 1 else 'has'} a different number of cells from the header, so values land in the wrong column or the row is cut short.",
+                                   f"Rule: every row has the header's {width} columns. Reality: row {ln} has {n}.", 50,
+                                   verify=f"Open {f.rel(p)} at line {ln}."))
+    if not out:
+        if checked == 0:
+            return [Finding("C2", EMPTY, "empty or half-written files", wrong="Not measured: no data, document or media files found.")]
+        return [Finding("C2", PASS, f"empty or half-written files ({checked} checked)")]
+    return out
+
+
+def _sniff(t: str) -> str:
+    head = t[:2000]
+    return ";" if head.count(";") > head.count(",") and "\n" in head else ","
+
+
+def _c2(f, p, title, wrong, how, sev, verify="", status=DEFECT, assumption="") -> Finding:
+    users = sorted({f.rel(x) for x, _ in f.referrers.get(p.name.lower(), [])})[:3]
+    return Finding("C2", status, title, wrong=wrong, how=how,
+                   connects=(f"{p.name} is named in {', '.join(users)}." if users else
+                             f"Nothing in the folder names {p.name}; the step that writes it is the place to look."),
+                   verify=verify or f"Look at {f.rel(p)} in your file browser (size and date).",
+                   severity=sev, files=[f.rel(p)],
+                   investigate="Find the step that writes this file and why it stopped or wrote nothing.",
+                   assumption=assumption or f"{p.name} is a finished output that a later step needs, not a placeholder.")
+
+
+# ---------------------------------------------------------------- audio
+
+def have_ffmpeg() -> bool:
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def ff_duration(p: Path) -> float | None:
+    r = subprocess.run([shutil.which("ffprobe"), "-v", "error", "-show_entries", "format=duration",
+                        "-of", "csv=p=0", str(p)], capture_output=True, timeout=60)
+    try:
+        return float(r.stdout.decode().strip())
+    except ValueError:
+        return None
+
+
+def ff_silences(p: Path, db: float, min_s: float) -> tuple[list[tuple[float, float]], float | None]:
+    dur = ff_duration(p)
+    r = subprocess.run([shutil.which("ffmpeg"), "-hide_banner", "-nostats", "-i", str(p), "-map", "0:a:0",
+                        "-af", f"silencedetect=n={db}dB:d={min_s}", "-f", "null", "-"],
+                       capture_output=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError("ffmpeg could not decode it")
+    err = r.stderr.decode(errors="replace")
+    starts = [float(x) for x in re.findall(r"silence_start: (-?[\d.]+)", err)]
+    ends = [float(x) for x in re.findall(r"silence_end: (-?[\d.]+)", err)]
+    out = []
+    for i, s in enumerate(starts):
+        e = ends[i] if i < len(ends) else (dur or s)
+        out.append((max(0.0, s), e))
+    return out, dur
+
+
+def py_silences(p: Path, db: float, min_s: float, max_s: float) -> tuple[list[tuple[float, float]], float]:
+    """Silence scan for 16-bit PCM WAV with no ffmpeg. 50 ms windows."""
+    with wave.open(str(p), "rb") as w:
+        if w.getsampwidth() != 2:
+            raise RuntimeError(f"{w.getsampwidth() * 8}-bit WAV needs ffmpeg")
+        ch, rate, n = w.getnchannels(), w.getframerate(), w.getnframes()
+        dur = n / float(rate)
+        if dur > max_s:
+            raise RuntimeError(f"{dur / 60:.0f} min is too long to scan without ffmpeg")
+        a = array.array("h")
+        a.frombytes(w.readframes(n))
+    if sys.byteorder == "big":
+        a.byteswap()
+    win = max(1, int(rate * 0.05)) * ch
+    thresh = (10 ** (db / 20.0) * 32768.0) ** 2
+    step = 4 * ch
+    out, start = [], None
+    nwin = (len(a) + win - 1) // win
+    for k in range(nwin):
+        seg = a[k * win:(k + 1) * win:step]
+        ms = sum(v * v for v in seg) / max(1, len(seg))
+        t = k * 0.05
+        if ms <= thresh:
+            if start is None:
+                start = t
+        elif start is not None:
+            if t - start >= min_s:
+                out.append((start, t))
+            start = None
+    if start is not None and dur - start >= min_s:
+        out.append((start, dur))
+    return out, dur
+
+
+def mmss(s: float) -> str:
+    return f"{int(s // 60)}:{s % 60:04.1f}"
+
+
+def c3_audio(f: Folder, opts, T) -> list[Finding]:
+    files = [p for p in f.files if f.ext(p) in AUDIO and f.in_scope(p)]
+    if opts.no_audio:
+        return [Finding("C3", EMPTY, "audio silence", wrong="Not measured: audio checks were turned off (--no-audio).")]
+    if not files:
+        return [Finding("C3", EMPTY, "audio silence", wrong="Not measured: there is no audio in this folder.")]
+    files.sort(key=lambda p: f.mtime(p), reverse=True)
+    skipped = files[T["audio_max_files"]:]
+    files = files[:T["audio_max_files"]]
+    ff = have_ffmpeg()
+    out, measured, cnr = [], 0, []
+    for p in files:
+        try:
+            if f.size(p) < 200:
+                continue    # C2 reports it
+        except OSError:
+            continue
+        try:
+            if ff:
+                sil, dur = ff_silences(p, T["silence_db"], 0.05)
+            elif f.ext(p) == ".wav":
+                sil, dur = py_silences(p, T["silence_db"], 0.05, T["fallback_wav_max_s"])
+            else:
+                cnr.append((p, "ffmpeg is not installed"))
+                continue
+        except (RuntimeError, wave.Error, EOFError, subprocess.TimeoutExpired, OSError) as ex:
+            if ff and f.ext(p) in AUDIO:
+                out.append(Finding("C3", DEFECT, "audio that won't decode",
+                    wrong=f"{p.name} can't be decoded, so it will play as nothing or break the step that mixes it.",
+                    how=f"Rule: an audio output decodes. Reality: {ex}.",
+                    connects=_users(f, p), verify=f"Try to play {f.rel(p)}.", severity=70, files=[f.rel(p)],
+                    investigate="Find the step that wrote it and whether it was cut off.",
+                    assumption=f"{p.name} is meant to be playable audio."))
+            else:
+                cnr.append((p, str(ex)))
+            continue
+        measured += 1
+        if not dur:
+            continue
+        users = _users(f, p)
+        full = [(s, e) for s, e in sil if s <= 0.01 and e >= dur - 0.06]
+        if full:
+            out.append(Finding("C3", DEFECT, "silent audio file",
+                wrong=f"{p.name} is silent from start to end ({dur:.1f} s): anything that uses it plays nothing.",
+                how=f"Rule: an audio output has sound. Reality: below {T['silence_db']:.0f} dB for its whole length.",
+                connects=users, verify=f"Play {f.rel(p)}.", severity=85, files=[f.rel(p)],
+                investigate="Find the step that renders this file and what input it got (empty text, missing source, muted track).",
+                assumption=f"Audio files below {T['silence_db']:.0f} dB for their whole length are faults."))
+            continue
+        lead = sil[0][1] if sil and sil[0][0] <= 0.01 else 0.0
+        if lead > T["lead_silence_s"]:
+            out.append(Finding("C3", DEFECT, "silence at the start",
+                wrong=f"{p.name} opens with {lead:.1f} s of silence before any sound; joined into a sequence, that is dead air.",
+                how=f"Rule: under {T['lead_silence_s']} s of leading silence (Trace default). Reality: {lead:.1f} s below {T['silence_db']:.0f} dB.",
+                connects=users, verify=f"Play {f.rel(p)} from 0:00.", severity=55, files=[f.rel(p)],
+                investigate="Find which input or step added the lead-in (often a padded clip or a wrong start offset).",
+                assumption=f"Leading silence over {T['lead_silence_s']} s in an audio output is a fault, not a planned pause."))
+        gaps = [(s, e) for s, e in sil if s > 0.01 and e < dur - 0.06 and e - s >= T["gap_s"]]
+        if gaps:
+            s, e = gaps[0]
+            more = f" and {len(gaps) - 1} more" if len(gaps) > 1 else ""
+            out.append(Finding("C3", DEFECT, "silence inside the audio",
+                wrong=f"{p.name} goes silent for {e - s:.1f} s at {mmss(s)}{more}: listeners hear dead air unless that pause is planned.",
+                how=f"Rule: no silence of {T['gap_s']} s or more below {T['silence_db']:.0f} dB (Trace default). Reality: {mmss(s)} to {mmss(e)}{more}.",
+                connects=users, verify=f"Play {f.rel(p)} at {mmss(s)}.", severity=50 + min(len(gaps), 10), files=[f.rel(p)],
+                investigate="Line the gap up with the input that should fill it (a cue sheet, timing file or script row at that time).",
+                assumption=f"A silence of {T['gap_s']} s or more inside an audio output is a fault unless a document plans it."))
+        trail = [(s, e) for s, e in sil if e >= dur - 0.06 and s > 0.01]
+        if trail and trail[-1][1] - trail[-1][0] >= T["trail_silence_s"]:
+            s, e = trail[-1]
+            out.append(Finding("C3", QUESTION, "long silence at the end",
+                wrong=f"{p.name} ends with {e - s:.1f} s of silence. That may be padding on purpose, or the content ran short.",
+                how=f"No written rule. Reality: silence from {mmss(s)} to the end ({mmss(e)}).",
+                connects=users, verify=f"Play the last seconds of {f.rel(p)}.", severity=10, files=[f.rel(p)],
+                assumption=f"Trailing silence of {T['trail_silence_s']} s or more is padding, not a short render."))
+    if cnr:
+        p, why = cnr[0]
+        out.append(Finding("C3", CNR, f"{len(cnr)} audio file{'s' if len(cnr) != 1 else ''} not measured",
+            wrong=f"Not checked: {len(cnr)} audio file{'s' if len(cnr) != 1 else ''} couldn't be measured ({why} for {p.name}).",
+            how="The silence rules need decoded audio, so these files have no verdict.",
+            connects="Audio outputs → whatever joins or mixes them.",
+            verify="Install ffmpeg (https://ffmpeg.org/download.html), make sure `ffmpeg -version` works, and run again.",
+            severity=20, files=[f.rel(x) for x, _ in cnr[:5]]))
+    if skipped:
+        out.append(Finding("C3", EMPTY, f"{len(skipped)} older audio files not measured",
+            wrong=f"Not measured: only the {len(files)} newest audio files were scanned to keep triage fast. Use --focus on one to measure it.",
+            files=[f.rel(x) for x in skipped[:5]]))
+    if not any(x.status in (DEFECT, QUESTION) for x in out):
+        out.append(Finding("C3", PASS, f"audio silence ({measured} file{'s' if measured != 1 else ''} measured)"))
+    return out
+
+
+def _users(f: Folder, p: Path) -> str:
+    users = sorted({f.rel(x) for x, _ in f.referrers.get(p.name.lower(), [])})[:3]
+    if users:
+        return f"{p.name} is used by {', '.join(users)}."
+    return f"Nothing in the folder names {p.name}; check which step writes it and what joins it."
+
+
+# ---------------------------------------------------------------- steps that never finished
+
+ERR_PAT = re.compile(r"Traceback \(most recent call last\)|^\s*(?:\w+\.)*\w*(?:Error|Exception)\b[:\s]|"
+                     r"\bFATAL\b|\bKilled\b|Segmentation fault|\bpanic:|\bAborted\b|"
+                     r"exit(?:ed)?(?: with)? (?:code|status) [1-9]\d*|non-zero exit|returned non-zero|"
+                     r"\bERROR\b|CUDA out of memory|MemoryError|Out of memory|rate limit(?:ed)?|429 Too Many", re.I | re.M)
+FALLBACK_PAT = re.compile(r"\bfall(?:ing)? ?back\b|\bfallback\b|using (?:a )?placeholder|\bplaceholder used\b|"
+                          r"skipp(?:ed|ing) (?:missing|empty|line|row|file|clip)|\bstub(?:bed)?\b|"
+                          r"defaulting to|not found, using|substitut(?:ed|ing)", re.I)
+LOG_NAMES = re.compile(r"(\.log|\.err|\.out|\.stderr|\.stdout)$|^(nohup\.out|stderr.*|stdout.*|.*_log\.txt|log\.txt)$", re.I)
+SUCCESS_PAT = re.compile(r"\b(done|finished|completed|success(?:fully)?|wrote \d+|all good|ok)\b[.!]?\s*$", re.I)
+BAD_STATUS = {"failed", "fail", "error", "fallback", "refused", "stopped", "killed", "aborted", "timeout", "partial"}
+
+
+def c4_unfinished(f: Folder) -> list[Finding]:
+    out, seen_logs, seen_events = [], 0, 0
+    for p in f.files:
+        if not f.in_scope(p):
+            continue
+        name = p.name.lower()
+        e = f.ext(p)
+        if e == ".jsonl" or (e == ".json" and ("trace" in name or "event" in name or "run" in name)):
+            evs = _events(f, p)
+            if evs:
+                seen_events += 1
+                out += _event_findings(f, p, evs)
+            continue
+        if not LOG_NAMES.search(name):
+            continue
+        try:
+            if f.size(p) > 50_000_000:
+                continue
+        except OSError:
+            continue
+        t = f.text(p)
+        if t is None:
+            continue
+        seen_logs += 1
+        lines = t.splitlines()
+        tail = lines[-40:]
+        base = len(lines) - len(tail)
+        last_err = None
+        for i, line in enumerate(tail):
+            if ERR_PAT.search(line):
+                last_err = (base + i + 1, line.strip())
+        ends_ok = bool(tail) and SUCCESS_PAT.search(tail[-1].strip() or (tail[-2] if len(tail) > 1 else ""))
+        if last_err and not ends_ok:
+            ln, txt = last_err
+            out.append(Finding("C4", DEFECT, "a step ended on an error",
+                wrong=f"The run that wrote {p.name} ended on an error, so its outputs may be missing, partial or stale while everything downstream carries on.",
+                how=f"Rule: a step's log ends cleanly. Reality: line {ln}: \"{txt[:160]}\" near the end, with no success line after it.",
+                connects=f"{p.name} → the outputs of the step that wrote it (same folder or named in the log).",
+                verify=f"Open {f.rel(p)} at line {ln}.", severity=65, files=[f.rel(p)],
+                investigate="Read the error, find which step and which output it hit, and whether that output was rebuilt later.",
+                assumption="A log that ends on an error means its step didn't finish."))
+        fb = [(i + 1, l.strip()) for i, l in enumerate(lines) if FALLBACK_PAT.search(l)]
+        if fb:
+            ln, txt = fb[0]
+            out.append(Finding("C4", DEFECT if len(fb) <= 50 else QUESTION, "a step took a fallback",
+                wrong=f"{p.name} says a step fell back or skipped something {len(fb)} time{'s' if len(fb) != 1 else ''}. "
+                      "The step still reports success, but its output isn't what was asked for.",
+                how=f"Rule: a fallback is a silent substitution, not a success. Reality: line {ln}: \"{txt[:160]}\".",
+                connects=f"{p.name} → the outputs of the step that wrote it.",
+                verify=f"Open {f.rel(p)} at line {ln} (search for 'fallback' or 'skip').", severity=58, files=[f.rel(p)],
+                investigate="Find what was substituted or skipped and which output carries the substitute.",
+                assumption="A fallback or skip written in a log is a fault unless a document says it's expected."))
+    if not out:
+        if not seen_logs and not seen_events:
+            return [Finding("C4", EMPTY, "steps that never finished",
+                            wrong="Not measured: no run logs or event logs here, so there's no record of which steps finished.")]
+        return [Finding("C4", PASS, f"steps finished ({seen_logs} logs, {seen_events} event files)")]
+    return out
+
+
+def _events(f: Folder, p: Path) -> list[dict]:
+    t = f.text(p)
+    if not t:
+        return []
+    evs = []
+    if f.ext(p) == ".jsonl":
+        for line in t.splitlines()[:200_000]:
+            try:
+                o = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(o, dict):
+                evs.append(o)
+    else:
+        try:
+            o = json.loads(t)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(o, dict):
+            o = next((v for v in o.values() if isinstance(v, list)), [])
+        if isinstance(o, list):
+            evs = [x for x in o if isinstance(x, dict)]
+    keyed = [x for x in evs if any(k in x for k in ("event_id", "run_id", "step_id", "task_id"))
+             and any(k in x for k in ("start", "started", "started_at", "start_time", "status", "end", "ended_at"))]
+    return keyed
+
+
+def _event_findings(f: Folder, p: Path, evs: list[dict]) -> list[Finding]:
+    raw = _event_findings_each(f, p, evs)
+    if len(raw) <= 2:
+        return raw
+    groups: dict[str, list[Finding]] = {}
+    for x in raw:
+        groups.setdefault(x.title.split("' ", 1)[-1], []).append(x)
+    out = []
+    for why, xs in groups.items():
+        nodes = sorted({x.title.split("'")[1] for x in xs})
+        first = xs[0]
+        out.append(Finding("C4", DEFECT, f"{len(xs)} step runs {why}",
+            wrong=f"{len(xs)} runs logged in {p.name} {why} (steps: {', '.join(nodes[:6])}{' and more' if len(nodes) > 6 else ''}). "
+                  "Their outputs may be stale or substitutes even though later steps went on.",
+            how=first.how, connects=f"{', '.join(nodes[:4])} → everything that reads their outputs.",
+            verify=first.verify, severity=first.severity + min(len(xs), 10), files=[f.rel(p)],
+            investigate=f"Check whether the outputs of {', '.join(nodes[:3])} were rebuilt after these runs.",
+            assumption=first.assumption))
+    return out
+
+
+def _event_findings_each(f: Folder, p: Path, evs: list[dict]) -> list[Finding]:
+    by: dict[str, dict] = {}
+    for e in evs:
+        eid = str(e.get("event_id") or e.get("run_id") or e.get("step_id") or e.get("task_id"))
+        by.setdefault(eid, {}).update({k: v for k, v in e.items() if v not in (None, "")})
+    out = []
+    for eid, e in by.items():
+        node = e.get("node_id") or e.get("step") or e.get("node") or e.get("name") or e.get("tool") or eid
+        started = any(k in e for k in ("start", "started", "started_at", "start_time"))
+        ended = any(k in e for k in ("end", "ended", "ended_at", "end_time", "finished_at", "duration"))
+        status = str(e.get("status", "")).lower()
+        if started and not ended and status not in ("ok", "done", "success", "completed", "pass"):
+            out.append(Finding("C4", DEFECT, f"step '{node}' never finished",
+                wrong=f"The '{node}' step started but has no end: it was stopped or crashed, so its outputs can't be trusted.",
+                how=f"Rule: every started step has an end. Reality: {eid} in {p.name} has a start and no end.",
+                connects=f"{node} → everything that reads its outputs.",
+                verify=f"Search {f.rel(p)} for {eid}.", severity=68, files=[f.rel(p)],
+                investigate=f"Find what '{node}' writes and whether those files are from this run or an older one.",
+                assumption="Every step logged with a start should log an end."))
+        elif status in BAD_STATUS or e.get("fallbacks") or e.get("fallback") or e.get("kind") == "fallback":
+            why = status if status in BAD_STATUS else "fallback taken"
+            detail = str(e.get("reason") or e.get("fallback") or e.get("fallbacks") or e.get("error") or e.get("summary") or "")[:160]
+            out.append(Finding("C4", DEFECT, f"step '{node}' {why}",
+                wrong=f"The '{node}' step reported '{why}', so its output isn't the real thing even if later steps ran.",
+                how=f"Rule: a step that feeds others ends ok. Reality: status '{why}'{(': ' + detail) if detail else ''}.",
+                connects=f"{node} → everything that reads its outputs.",
+                verify=f"Search {f.rel(p)} for {eid}.", severity=62, files=[f.rel(p)],
+                investigate=f"Find which outputs '{node}' wrote and whether a later step used them.",
+                assumption=f"A '{why}' status means the step's output can't be used."))
+    return out
+
+
+# ---------------------------------------------------------------- dropped rows
+
+@dataclass
+class Table:
+    path: Path
+    label: str
+    key: str
+    ids: list
+    lines: dict    # id -> line number (1-based) where we could tell
+
+
+def md_tables(text: str):
+    cur, start = None, 0
+    for i, line in enumerate(text.splitlines() + [""], 1):
+        s = line.strip()
+        if s.startswith("|") and s.endswith("|") and len(s) > 1:
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if cur is None:
+                cur, start = (cells, []), i
+            elif all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+                continue
+            else:
+                cur[1].append((i, cells))
+        else:
+            if cur:
+                yield cur[0], cur[1]
+            cur = None
+
+
+def _pick_key(headers: list[str], rows: list[list[str]]) -> int | None:
+    norm = [h.strip().lower() for h in headers]
+    for i, h in enumerate(norm):
+        if h in KEY_NAMES or (h.endswith("_id") and i == 0):
+            vals = [r[i].strip() for r in rows if i < len(r) and r[i].strip()]
+            if len(vals) >= 3 and len(set(vals)) >= 0.9 * len(vals):
+                return i
+    return None
+
+
+def load_tables(f: Folder) -> list[Table]:
+    out = []
+    for p in f.files:
+        e = f.ext(p)
+        if e not in (".csv", ".tsv", ".json", ".jsonl", ".md"):
+            continue
+        try:
+            if f.size(p) > TABLE_MAX or f.size(p) == 0:
+                continue
+        except OSError:
+            continue
+        t = f.text(p)
+        if not t:
+            continue
+        try:
+            if e in (".csv", ".tsv"):
+                rows = list(csv.reader(io.StringIO(t), delimiter="\t" if e == ".tsv" else _sniff(t)))
+                if len(rows) < 4:
+                    continue
+                k = _pick_key(rows[0], rows[1:])
+                if k is not None:
+                    ids = [r[k].strip() for r in rows[1:] if k < len(r) and r[k].strip()]
+                    lines = {r[k].strip(): i + 2 for i, r in enumerate(rows[1:]) if k < len(r)}
+                    out.append(Table(p, f.rel(p), rows[0][k].strip().lower(), ids, lines))
+            elif e == ".md":
+                for n, (head, rows) in enumerate(md_tables(t)):
+                    cells = [c for _, c in rows]
+                    k = _pick_key(head, cells)
+                    if k is not None and len(cells) >= 3:
+                        ids = [c[k].strip() for c in cells if k < len(c) and c[k].strip()]
+                        lines = {c[k].strip(): ln for ln, c in rows if k < len(c)}
+                        out.append(Table(p, f"{f.rel(p)} (table {n + 1})", head[k].strip().lower(), ids, lines))
+            else:
+                objs = []
+                if e == ".jsonl":
+                    for line in t.splitlines():
+                        try:
+                            o = json.loads(line)
+                            if isinstance(o, dict):
+                                objs.append(o)
+                        except json.JSONDecodeError:
+                            pass
+                    cands = [("", objs)]
+                else:
+                    o = json.loads(t)
+                    cands = []
+                    if isinstance(o, list):
+                        cands.append(("", o))
+                    elif isinstance(o, dict):
+                        for kk, v in o.items():
+                            if isinstance(v, list) and v and isinstance(v[0], dict):
+                                cands.append((kk, v))
+                for where, lst in cands:
+                    lst = [x for x in lst if isinstance(x, dict)]
+                    if len(lst) < 3:
+                        continue
+                    keys = list(lst[0].keys())
+                    rows = [[str(x.get(kk, "")) for kk in keys] for x in lst]
+                    k = _pick_key(keys, rows)
+                    if k is not None:
+                        ids = [r[k].strip() for r in rows if r[k].strip()]
+                        out.append(Table(p, f.rel(p) + (f" ({where})" if where else ""), keys[k].strip().lower(), ids, {}))
+        except (csv.Error, json.JSONDecodeError, UnicodeError, IndexError):
+            continue
+        if len(out) > 400:
+            break
+    return out
+
+
+VERSION_BITS = re.compile(r"(?:[_\-. ]?(?:v\d+[a-z]?|draft\d*[a-z]?|final|copy|old|new|backup|bak|filled|\d{4}-?\d{2}-?\d{2}|dec\d+|take\d+))+", re.I)
+
+
+def same_doc_family(a: Path, b: Path) -> bool:
+    """trace_scoping_draft2.md vs trace_scoping.md, script_v12.md vs script_v13.md: versions, not stages."""
+    na, nb = VERSION_BITS.sub("", a.stem.lower()), VERSION_BITS.sub("", b.stem.lower())
+    return a.name.lower() == b.name.lower() or (na == nb and na != "")
+
+
+def c5_dropped_rows(f: Folder, T) -> list[Finding]:
+    tables = [t for t in load_tables(f) if not all(re.fullmatch(r"\(?\d{1,5}[.)]?", x) for x in t.ids)]   # row numbers aren't identities
+    if len(tables) < 2:
+        return [Finding("C5", EMPTY, "dropped rows",
+                        wrong="Not measured: fewer than two tables here share an id column, so there's no hand-off to compare.")]
+    out, pairs = [], 0
+    by_key: dict[str, list[Table]] = {}
+    for t in tables:
+        by_key.setdefault(t.key, []).append(t)
+    for key, group in by_key.items():
+        for i in range(len(group)):
+            for j in range(i + 1, len(group)):
+                a, b = group[i], group[j]
+                if a.path == b.path or same_doc_family(a.path, b.path):
+                    continue
+                if not (f.in_scope(a.path) or f.in_scope(b.path)):
+                    continue
+                sa, sb = set(a.ids), set(b.ids)
+                inter = sa & sb
+                if not inter or len(inter) / min(len(sa), len(sb)) < T["overlap_min"]:
+                    continue
+                pairs += 1
+                if sa == sb:
+                    continue
+                ma, mb = f.mtime(a.path), f.mtime(b.path)
+                if sb < sa:                        # b holds a subset of a's ids: b is downstream
+                    up, down = a, b
+                elif sa < sb:
+                    up, down = b, a
+                else:                              # both have ids the other lacks: the newer one is downstream
+                    up, down = (a, b) if ma <= mb else (b, a)
+                stale = f.mtime(down.path) < f.mtime(up.path) - 1
+                su, sd = set(up.ids), set(down.ids)
+                dropped = [x for x in up.ids if x not in sd]
+                extra = [x for x in down.ids if x not in su]
+                if dropped and len(dropped) <= T["drop_max_share"] * len(su):
+                    ex = ", ".join(dropped[:6]) + (f" and {len(dropped) - 6} more" if len(dropped) > 6 else "")
+                    ln = up.lines.get(dropped[0])
+                    out.append(Finding("C5", DEFECT, f"{len(dropped)} row{'s' if len(dropped) != 1 else ''} dropped between two files",
+                        wrong=f"{down.label} is missing {len(dropped)} of the {len(su)} {key} values in {up.label}, so those items silently vanish from everything built on it.",
+                        how=f"Rule: a downstream file keeps every {key} from its upstream file. Reality: {len(sd & su)} of {len(su)} carried over; missing {ex}.",
+                        connects=(f"{up.label} → {down.label} (they share the '{key}' column)"
+                                  + (f"; {down.label.split(' (')[0]} is older than {up.label.split(' (')[0]}, so it may simply be stale." if stale else ".")),
+                        verify=f"Search {down.label.split(' (')[0]} for {key} {dropped[0]}" + (f"; it is at line {ln} of {up.label.split(' (')[0]}." if ln else "."),
+                        severity=60 + min(len(dropped), 15), files=[up.label.split(" (")[0], down.label.split(" (")[0]],
+                        investigate=f"Find the step that turns {up.label.split(' (')[0]} into {down.label.split(' (')[0]} and why it dropped these {key} values (filter, crash mid-loop, stale input).",
+                        assumption=f"{down.label} should carry every {key} in {up.label}, with no filter by design."))
+                if extra and len(extra) <= T["drop_max_share"] * len(sd):
+                    ex = ", ".join(extra[:6]) + (f" and {len(extra) - 6} more" if len(extra) > 6 else "")
+                    out.append(Finding("C5", QUESTION, f"{len(extra)} row{'s' if len(extra) != 1 else ''} with no source",
+                        wrong=f"{down.label} has {len(extra)} {key} value{'s' if len(extra) != 1 else ''} that {up.label} doesn't: either added on purpose, or left over from an older run.",
+                        how=f"No written rule. Reality: {ex} are only in the newer file.",
+                        connects=f"{up.label} → {down.label}.",
+                        verify=f"Search {up.label.split(' (')[0]} for {key} {extra[0]}.", severity=20,
+                        files=[up.label.split(" (")[0], down.label.split(" (")[0]],
+                        assumption=f"Rows in {down.label} that aren't in {up.label} are stale leftovers, not additions."))
+    best: dict[str, Finding] = {}            # one upstream per downstream: the closest match
+    rest = []
+    for x in out:
+        if x.status != DEFECT:
+            rest.append(x)
+            continue
+        k = x.files[1]
+        if k not in best or x.severity < best[k].severity:
+            best[k] = x
+    out = list(best.values()) + rest
+    if not out:
+        if pairs == 0:
+            return [Finding("C5", EMPTY, "dropped rows",
+                            wrong=f"Not measured: {len(tables)} tables found, but no two share enough ids to be one stream.")]
+        return [Finding("C5", PASS, f"dropped rows ({pairs} table pair{'s' if pairs != 1 else ''} compared)")]
+    return out
+
+
+# ---------------------------------------------------------------- placeholders
+
+PH_DEFECT = re.compile(r"\{\{\s*[\w.\-]+\s*\}\}|\bPLACEHOLDER\b|lorem ipsum|\[(?:MISSING|INSERT|TBD|TODO)[^\]]{0,40}\]|"
+                       r"<(?:missing|placeholder|insert[^>]{0,30})>|\bundefined\b|\bNaN\b", re.I)
+PH_QUESTION = re.compile(r"\bTODO\b|\bTBD\b|\bFIXME\b|\bXXX\b")
+
+
+def c6_placeholders(f: Folder) -> list[Finding]:
+    out, checked = [], 0
+    for p in f.files:
+        if not f.in_scope(p) or not f.in_output_dir(p):
+            continue
+        e = f.ext(p)
+        if e not in DATA | DOCS:
+            continue
+        try:
+            if f.size(p) > TEXT_MAX:
+                continue
+        except OSError:
+            continue
+        t = f.text(p)
+        if t is None:
+            continue
+        checked += 1
+        hits, qs = [], []
+        for i, line in enumerate(t.splitlines(), 1):
+            m = PH_DEFECT.search(line)
+            if m and not (e == ".html" and "{{" in m.group(0) and "<script" in t[:200000].lower()):
+                hits.append((i, m.group(0)))
+            elif PH_QUESTION.search(line):
+                qs.append((i, PH_QUESTION.search(line).group(0)))
+        if hits:
+            i, tok = hits[0]
+            out.append(Finding("C6", DEFECT, "placeholder left in an output",
+                wrong=f"{p.name} still contains '{tok}' {len(hits)} time{'s' if len(hits) != 1 else ''}: a reader or client will see a template hole, not content.",
+                how=f"Rule: a finished output has no unfilled tokens or placeholders. Reality: line {i}: '{tok}'.",
+                connects=_users(f, p), verify=f"Open {f.rel(p)} at line {i}.", severity=52, files=[f.rel(p)],
+                investigate="Find the step that fills this template and which value it didn't get.",
+                assumption=f"Tokens like '{tok}' in an output folder are unfilled placeholders."))
+        elif qs:
+            i, tok = qs[0]
+            out.append(Finding("C6", QUESTION, "to-do note in an output",
+                wrong=f"{p.name} has {len(qs)} '{tok}' note{'s' if len(qs) != 1 else ''}. Fine in a draft; a problem if this file ships.",
+                how=f"No written rule. Reality: line {i}.", connects=_users(f, p),
+                verify=f"Open {f.rel(p)} at line {i}.", severity=12, files=[f.rel(p)],
+                assumption=f"Files under {Path(f.rel(p)).parent} are finished outputs, not drafts."))
+    if not out:
+        if checked == 0:
+            return [Finding("C6", EMPTY, "placeholders in outputs",
+                            wrong="Not measured: no folder here is named like an output folder (output, out, render, export, final...).")]
+        return [Finding("C6", PASS, f"placeholders in outputs ({checked} files checked)")]
+    return out
+
+
+# ---------------------------------------------------------------- scope: changed / focus
+
+def changed_scope(f: Folder, since_hours: float | None, use_git: bool) -> set[Path] | None:
+    picked: set[Path] = set()
+    if use_git:
+        try:
+            r = subprocess.run(["git", "-C", str(f.root), "status", "--porcelain", "--untracked-files=all"],
+                               capture_output=True, timeout=30)
+            if r.returncode == 0:
+                top = subprocess.run(["git", "-C", str(f.root), "rev-parse", "--show-toplevel"],
+                                     capture_output=True, timeout=30).stdout.decode().strip()
+                for line in r.stdout.decode(errors="replace").splitlines():
+                    path = line[3:].split(" -> ")[-1].strip().strip('"')
+                    picked.add((Path(top) / path).resolve())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if since_hours:
+        cut = time.time() - since_hours * 3600
+        for p in f.files:
+            try:
+                if f.mtime(p) >= cut:
+                    picked.add(p.resolve())
+            except OSError:
+                pass
+    return picked
+
+
+def focus_scope(f: Folder, target: Path) -> tuple[set[Path], dict]:
+    """The output, what it names, what names it, and same-stem siblings."""
+    t = target.resolve()
+    scope = {t}
+    brief = {"target": f.rel(t), "names_it": [], "it_names": [], "siblings": [], "code_mentions": [], "doc_mentions": []}
+    for src, line in f.referrers.get(t.name.lower(), []):
+        scope.add(src.resolve())
+        brief["names_it"].append(f"{f.rel(src)}:{line}")
+    for line, r in f.refs.get(t, []) + f.refs.get(target, []):
+        st, p = resolve(f, t, r)
+        if p is not None:
+            scope.add(p.resolve())
+        brief["it_names"].append(f"line {line}: {r} ({'found' if st == 'ok' else st})")
+    stem = t.stem.lower()
+    for p in f.files:
+        if p.resolve() != t and p.stem.lower().startswith(stem) and len(stem) >= 3:
+            scope.add(p.resolve())
+            brief["siblings"].append(f.rel(p))
+    # who mentions it in code or docs: likely writers, readers and the rules for it
+    pat = re.compile(re.escape(t.name) + "|" + re.escape(t.stem) + r"\b", re.I) if len(t.stem) >= 4 else re.compile(re.escape(t.name), re.I)
+    for p in f.files:
+        e = f.ext(p)
+        if e not in CODE and e not in DOCS:
+            continue
+        txt = f.text(p)
+        if not txt or not pat.search(txt):
+            continue
+        hits = [i for i, l in enumerate(txt.splitlines(), 1) if pat.search(l)][:5]
+        (brief["code_mentions"] if e in CODE else brief["doc_mentions"]).append(f"{f.rel(p)}: lines {', '.join(map(str, hits))}")
+    for k in ("names_it", "it_names", "siblings", "code_mentions", "doc_mentions"):
+        brief[k] = brief[k][:15]
+    return scope, brief
+
+
+# ---------------------------------------------------------------- report
+
+def default_out(root: Path) -> Path:
+    base = Path(os.environ.get("TRACE_REPORTS") or (Path.home() / "trace_reports"))
+    return base / f"{re.sub(r'[^A-Za-z0-9_.-]+', '_', root.name)[:40]}-{time.strftime('%Y%m%d-%H%M%S')}"
+
+
+def build_md(f: Folder, findings: list[Finding], secs: float, opts, brief: dict | None) -> str:
+    real = [x for x in findings if x.status in (DEFECT, QUESTION, CNR)]
+    real.sort(key=rank, reverse=True)
+    top, seen = [], set()
+    for x in real:                      # one per check first, so the investigation covers different seams
+        if x.status != QUESTION and x.check not in seen and len(top) < 3:
+            top.append(x); seen.add(x.check)
+    for x in real:
+        if len(top) >= 3:
+            break
+        if x not in top and x.status != QUESTION:
+            top.append(x)
+    top = top or real[:3]
+    counts = {s: sum(1 for x in findings if x.status == s) for s in (DEFECT, QUESTION, CNR, EMPTY, PASS)}
+    L = [f"# Trace triage: {f.root.name}",
+         "",
+         f"Folder: `{f.root}`  ",
+         f"Scanned {len(f.files)} files{' (stopped at the limit)' if f.truncated else ''} in {secs:.1f} s, zero tokens. "
+         f"Scope: {'focus on ' + brief['target'] if brief else ('changed files only' if f.scope is not None else 'whole folder')}.  ",
+         f"Result: {counts[DEFECT]} defect{'s' if counts[DEFECT] != 1 else ''}, {counts[QUESTION]} question{'s' if counts[QUESTION] != 1 else ''}, "
+         f"{counts[CNR]} could not run, {counts[EMPTY]} not measured, {counts[PASS]} passed.",
+         ""]
+    if top:
+        L += ["## Investigate next (top " + str(len(top)) + ")", ""]
+        for i, x in enumerate(top, 1):
+            L.append(f"{i}. **{x.check} {x.title}**: {x.investigate or x.wrong} Files: {', '.join('`' + y + '`' for y in x.files[:3])}")
+        L.append("")
+    if real:
+        L += ["## Findings", ""]
+        shown = real[:12]
+        for i, x in enumerate(shown, 1):
+            L += ["```", x.card(i, len(real)), "```", ""]
+        if len(real) > len(shown):
+            L += [f"{len(real) - len(shown)} more findings are in triage.json. A whole-folder scan of a busy folder is noisy: "
+                  "re-run with --focus <output> or on the pipeline's own subfolder.", ""]
+    L += ["## What ran", ""]
+    names = {"C1": "referenced files on disk", "C2": "empty or half-written files", "C3": "audio silence",
+             "C4": "steps that never finished", "C5": "rows dropped between tables", "C6": "placeholders in outputs"}
+    for c, nm in names.items():
+        xs = [x for x in findings if x.check == c]
+        if not xs:
+            continue
+        sts = [x.status for x in xs]
+        if DEFECT in sts or QUESTION in sts or CNR in sts:
+            bits = [f"{sts.count(s)} {LABEL[s].lower()}" for s in (DEFECT, QUESTION, CNR) if s in sts]
+            L.append(f"- {c} · {nm}: " + ", ".join(bits))
+        else:
+            x = xs[0]
+            L.append(f"- {c} · {LABEL[x.status]} · {x.title}" + (f": {x.wrong}" if x.status == EMPTY and x.wrong else ""))
+    L.append("")
+    assumed = []
+    for x in real:
+        if x.assumption and x.assumption not in assumed:
+            assumed.append(x.assumption)
+    if assumed:
+        L += ["## Rules triage assumed (candidates for \"What I assumed\")", ""]
+        for i, a in enumerate(assumed[:6], 1):
+            L.append(f"{i}. {a} yes / no")
+        L.append("")
+    if brief:
+        L += ["## Focus brief (for the investigation)", ""]
+        for k, title in (("names_it", "Files that name it"), ("it_names", "Files it names"), ("siblings", "Same-name siblings"),
+                         ("code_mentions", "Code that mentions it (likely writers and readers)"),
+                         ("doc_mentions", "Documents that mention it (likely rules)")):
+            L.append(f"- {title}: " + ("; ".join(brief[k]) if brief[k] else "none found"))
+        L.append("")
+    return "\n".join(L)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Trace triage: zero-token seam checks on a folder-based pipeline.")
+    ap.add_argument("folder")
+    ap.add_argument("--focus", help="one output file to investigate (scopes every check to it and its neighbours)")
+    ap.add_argument("--changed", action="store_true", help="only files git reports as changed or new")
+    ap.add_argument("--since-hours", type=float, help="only files modified in the last N hours")
+    ap.add_argument("--out", help="report folder (default ~/trace_reports/<folder>-<time>)")
+    ap.add_argument("--rules", help="JSON file of threshold overrides (keys as in DEFAULTS)")
+    ap.add_argument("--no-audio", action="store_true")
+    ap.add_argument("--json", action="store_true", help="print JSON instead of markdown")
+    opts = ap.parse_args(argv)
+
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    root = Path(opts.folder).expanduser()
+    if not root.is_dir():
+        print(f"Not a folder: {root}", file=sys.stderr)
+        return 2
+    T = dict(DEFAULTS)
+    if opts.rules:
+        T.update(json.loads(Path(opts.rules).read_text(encoding="utf-8")))
+    t0 = time.time()
+    f = Folder(root, opts)
+    index_refs(f)
+    brief = None
+    if opts.focus:
+        target = Path(opts.focus)
+        if not target.is_absolute():
+            target = (f.root / target) if (f.root / target).exists() else Path.cwd() / target
+        if not target.exists():
+            print(f"Focus file not found: {opts.focus}", file=sys.stderr)
+            return 2
+        f.scope, brief = focus_scope(f, target)
+    elif opts.changed or opts.since_hours:
+        f.scope = changed_scope(f, opts.since_hours, opts.changed)
+
+    findings: list[Finding] = []
+    for fn in (lambda: c1_missing_refs(f), lambda: c2_empty_partial(f), lambda: c3_audio(f, opts, T),
+               lambda: c4_unfinished(f), lambda: c5_dropped_rows(f, T), lambda: c6_placeholders(f)):
+        try:
+            findings += fn()
+        except Exception as ex:    # a broken check reports could_not_run, never pass
+            name = getattr(fn, "__name__", "check")
+            findings.append(Finding("C?", CNR, "a check crashed", wrong=f"Not checked: {type(ex).__name__}: {ex}.",
+                                    how="Triage bug, not a pipeline fault.", connects="", verify="Run again with the same folder and send the output to Trace.", severity=5))
+    secs = time.time() - t0
+
+    out_dir = Path(opts.out).expanduser() if opts.out else default_out(f.root)
+    try:
+        out_dir.resolve().relative_to(f.root)
+        print("Refusing to write the report inside the scanned folder; pass --out somewhere else.", file=sys.stderr)
+        return 2
+    except ValueError:
+        pass
+    out_dir.mkdir(parents=True, exist_ok=True)
+    md = build_md(f, findings, secs, opts, brief)
+    payload = {"trace_triage": VERSION, "folder": str(f.root), "seconds": round(secs, 2), "files": len(f.files),
+               "scope": "focus" if brief else ("changed" if f.scope is not None else "all"), "thresholds": T,
+               "focus_brief": brief, "findings": [asdict(x) | {"rank": rank(x)} for x in sorted(findings, key=rank, reverse=True)]}
+    (out_dir / "triage.json").write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    (out_dir / "triage.md").write_text(md, encoding="utf-8")
+    print(json.dumps(payload, indent=2, ensure_ascii=False) if opts.json else md)
+    print(f"\nReport folder: {out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
