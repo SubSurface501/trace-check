@@ -2,6 +2,8 @@
 
 Finds silent faults in folder-based AI pipelines: the kind where every step said "done" and the final output is still wrong.
 
+> **Early release (0.1, December 2026).** It works end to end on a demo pipeline and has been run on one real production folder. Expect rough edges. If a finding is wrong or a question is confusing, open an issue on GitHub or email me (address under Contact, below). Every report helps.
+
 1. **Triage** (zero tokens, seconds): a Python script checks six seams: files that are named but missing, empty or half-written outputs, silence in audio, steps that never finished or fell back, rows dropped between two tables, placeholders left in outputs.
 2. **A short interview** (about 5 minutes, first check only): which output matters most, the last time it broke, and whether the oddities triage found are planned or broken. Your answers become the rules it checks against, so it doesn't guess. Type `skip` to go straight to the check, or start with `/trace-check quick <folder>`.
 3. **Investigation** (bounded tokens): Claude takes the top 1–3 anomalies, finds the rule each one breaks in your answers, code and docs, and measures it.
@@ -50,3 +52,9 @@ python scripts/triage.py <folder> [--focus <file>] [--changed] [--since-hours N]
 - Edit, move or delete anything in your folder, or run your pipeline's scripts.
 - Open `.env` files or credentials.
 - Call a taste choice (a hard cut, the pacing, the wording) a defect. Those come back as questions.
+
+## Contact
+
+Contact: jacob.ecommerce@gmail.com
+
+Write for questions, a finding that looks wrong, or help applying Trace to your own pipeline.
