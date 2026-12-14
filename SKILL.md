@@ -95,7 +95,7 @@ Then a short **Questions for you** list (taste and intent; never mixed into the 
 
 A filled-in example is in `${CLAUDE_SKILL_DIR}/examples/sample_report_podcast.md`.
 
-Finally, offer (don't do it unasked) to save the person's confirmed answers, from the interview and the closing questions, to `TRACE_RULES.md` in their folder, one line each with its interview id, so the next check starts from them and skips the interview.
+Finally, offer (don't do it unasked) to save the person's confirmed answers, from the interview and the closing questions, to `TRACE_RULES.md` in their folder, one line each with its interview id, so the next check starts from them and skips the interview. Copy each rule exactly as the person confirmed it: one line per id, no duplicates, never widened ("L05 was not cut" must not become "no line is ever cut"). List open answers separately under "Still open".
 
 ## Repair (only when the person asks)
 

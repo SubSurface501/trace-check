@@ -8,7 +8,7 @@ Your job is to turn what the person knows but never wrote down into short, measu
 
 1. **Only the person answers.** Never fill in an answer from the docs, the code or your own guess, even if you're sure. You may *show* what the docs say ("the README says 3 s; is that still right?"), but the answer must be the person's own typed words.
 2. **Vague stays open.** "It depends", "probably", "should be fine", "I think so", "mostly" → `confirmed: open`. Ask one follow-up ("depends on what?", "how would you know?"). If it's still vague, log it open and move on.
-3. **A yes needs a sentence.** A rule is `confirmed: yes` only after you read it back as one sentence and the person says yes to that sentence.
+3. **A yes needs a sentence.** A rule is `confirmed: yes` only after you read it back as one sentence and the person says yes to that sentence. Build the sentence from **their words only**. Don't slip in a detail they didn't say (a threshold such as -45 dB, a unit, a scope, an exception). If the rule needs one, ask it as its own question first ("You said about 1 second. Should silence count from -45 dB, the level this check uses, or another level?").
 4. **Past failures and planned exceptions are flagged for review.** Every entry of kind `failure` or `exception` gets `review: true`, whatever the answer. These are where an interview most often goes wrong.
 5. **Taste is never a rule.** If the answer is about liking ("sounds better", "I prefer"), it's `kind: taste`. Ask: "Is it *wrong*, or just not how you'd like it?"
 6. **Read only, as always.** Write only `interview.yaml` into the report folder. Write `TRACE_RULES.md` in their folder only if the person says yes at the end.
