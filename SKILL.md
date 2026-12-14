@@ -47,7 +47,11 @@ Follow the **Hard rules** and **How to ask** in `${CLAUDE_SKILL_DIR}/reference/i
 
 1. **What matters (1 question):** "Which output, if it's wrong, gives you a bad day, and who sees it?"
 2. **Last failure (1 question):** "Tell me about the last time that output was wrong and every step said it worked. What was wrong, and how did you find out?"
-3. **Planned or broken (up to 3 questions):** for the top items under triage's "Investigate next", show the anchor (file and line, or the timestamp to play) and ask: "On purpose, or broken?" Bracket any number ("Is 2 s of silence wrong? Is 0.5 s?").
+3. **Planned or broken (up to 3 questions):** for the top items under triage's "Investigate next", put the evidence in front of the person **before** you ask, so they can answer without hunting for it:
+   - an **Evidence** block: the full absolute path of each file involved (so it can be pasted into File Explorer or a player), the measurement triage made (for example "loudest point below -45 dB for all 2.0 s"), and the relevant lines **quoted in full** with their line numbers (the cue entry, the script row);
+   - an offer to open it: "Type `open` and I'll open it for you." On `open`, open the file in the person's default app (Windows: `Start-Process "<full path>"`; macOS: `open "<full path>"`; Linux: `xdg-open "<full path>"`). Opening is not editing: never change the file.
+   
+   Then ask: "On purpose, or broken?" Bracket any number ("Is 2 s of silence wrong? Is 0.5 s?").
 4. **Taste (1 question):** "Which files are your own judgement calls that an agent should never change?"
 
 Log every question in `interview.yaml` in the report folder, in the shape the reference gives (`asked_from: skill`, `block: 0` for the first-run questions). Then carry the answers into the investigation:
