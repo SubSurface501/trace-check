@@ -9,7 +9,9 @@ Finds silent faults in folder-based AI pipelines: the kind where every step said
 
 Every finding comes as a 4-part card (what's wrong, rule vs reality, how it connects, check it yourself) and the report ends with "What I assumed", so you can correct any guess in one word.
 
-It reads your folder and writes nothing in it. The report goes to `~/trace_reports/`.
+See a real report from a live run: [examples/sample_report_podcast_live.md](examples/sample_report_podcast_live.md).
+
+It reads your folder and writes nothing in it, except `TRACE_RULES.md` if you say yes at the end. The report goes to `~/trace_reports/`.
 
 ## Install
 
