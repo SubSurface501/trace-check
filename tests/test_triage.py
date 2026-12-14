@@ -153,6 +153,56 @@ class Leads(unittest.TestCase):
         self.assertEqual([x["status"] for x in c3], ["empty"])
 
 
+class NoiseCuts(unittest.TestCase):
+    """Patterns from the first run on a real pipeline (Dec 14): review notes, loose mentions in docs, copied ledgers."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="trace_fix_"))
+        d = cls.tmp / "p"
+        (d / "output").mkdir(parents=True)
+        (d / "work").mkdir()
+        ids = [f"L{i:02d}" for i in range(1, 41)]
+        (d / "output" / "fill.csv").write_text("line,text\n" + "\n".join(f"{i},x" for i in ids[:38]) + "\n", encoding="utf-8")
+        # review notes that mention 10 lines, 2 of them not in fill.csv: notes on a subset, not its source
+        rows = "\n".join(f"| {i} | ok |" for i in ids[30:40])
+        (d / "output" / "review_1.md").write_text("| line | note |\n|---|---|\n" + rows + "\n", encoding="utf-8")
+        # a document that mentions a file loosely
+        (d / "output" / "render_notes.md").write_text("We used to write out.mp4 here.\n", encoding="utf-8")
+        # the same ledger in work/ and output/, both naming a missing file
+        for sub in ("work", "output"):
+            (d / sub / "ledger.csv").write_text("id,file\nA1,gone_track.mp3\n", encoding="utf-8")
+        # the same silent-start bed in work/ and output/; a data cell that is literally named "placeholder"
+        for sub in ("work", "output"):
+            fixtures.tone(d / sub / "beds" / "seg02.wav", [("silence", 2.5), ("tone", 1.0)])
+        (d / "output" / "slots.csv").write_text("id,kind\nS1,image\nS2,placeholder\nS3,image\n", encoding="utf-8")
+        cls.d = run(d)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_same_fault_in_copies_is_one_finding(self):
+        f = [x for x in by(self.d, "C3", "defect") if x["title"] == "silence at the start"]
+        self.assertEqual(len(f), 1, json.dumps(f))
+        self.assertIn("Same fault in the copy", f[0]["verify"])
+
+    def test_lowercase_placeholder_label_is_a_question(self):
+        self.assertEqual([x for x in by(self.d, "C6", "defect") if "slots.csv" in x["files"][0]], [])
+
+    def test_review_notes_are_not_an_upstream(self):
+        self.assertEqual(by(self.d, "C5", "defect"), [])
+
+    def test_document_mention_is_a_question(self):
+        q = [x for x in by(self.d, "C1") if "render_notes.md" in x["files"][0]]
+        self.assertTrue(q and q[0]["status"] == "question", json.dumps(by(self.d, "C1")))
+
+    def test_copied_ledgers_merge(self):
+        f = [x for x in by(self.d, "C1", "defect") if "ledger.csv" in x["files"][0]]
+        self.assertEqual(len(f), 1, json.dumps(f))
+        self.assertEqual(len(f[0]["files"]), 2)
+
+
 class NoFfmpeg(unittest.TestCase):
     def test_pure_python_wav_scan(self):
         tmp = Path(tempfile.mkdtemp(prefix="trace_fix_"))

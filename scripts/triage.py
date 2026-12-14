@@ -294,6 +294,28 @@ def resolve(f: Folder, src: Path, ref: str) -> tuple[str, Path | None]:
 
 
 def c1_missing_refs(f: Folder) -> list[Finding]:
+    return _merge_same_missing(_c1_each(f))
+
+
+def _merge_same_missing(found: list[Finding]) -> list[Finding]:
+    """Copies of one ledger in work/ and output/ that miss the same files are one finding."""
+    out, seen = [], {}
+    for x in found:
+        k = (x.status, x.how.split("Reality:", 1)[-1]) if x.status in (DEFECT, QUESTION) and x.check == "C1" else None
+        if k and k in seen:
+            first = seen[k]
+            first.files.append(x.files[0])
+            others = first.files[1:]
+            base = first.connects.split(" Copies naming the same missing files:")[0]
+            first.connects = base + " Copies naming the same missing files: " + ", ".join(others[:4]) + (" and more." if len(others) > 4 else ".")
+            continue
+        if k:
+            seen[k] = x
+        out.append(x)
+    return out
+
+
+def _c1_each(f: Folder) -> list[Finding]:
     out = []
     n_refs = 0
     for src, refs in f.refs.items():
@@ -320,7 +342,7 @@ def c1_missing_refs(f: Folder) -> list[Finding]:
                 assumption=f"{f.rel(src)} describes this folder, not a copy of another one."))
             continue
         structured = f.ext(src) in DATA
-        status = DEFECT if (structured or f.in_output_dir(src)) else QUESTION
+        status = DEFECT if structured else QUESTION   # documents name files loosely; data files are contracts
         media = [m for m in miss if Path(m[1].replace("\\", "/")).suffix.lower() in AUDIO | VIDEO | IMAGE]
         ex = "; ".join(f"line {l}: {r}" for l, r in miss[:4]) + (f"; and {len(miss) - 4} more" if len(miss) > 4 else "")
         users = sorted({f.rel(p) for p, _ in f.referrers.get(src.name.lower(), [])})[:3]
@@ -948,7 +970,8 @@ def c5_dropped_rows(f: Folder, T) -> list[Finding]:
                 su, sd = set(up.ids), set(down.ids)
                 dropped = [x for x in up.ids if x not in sd]
                 extra = [x for x in down.ids if x not in su]
-                if dropped and len(dropped) <= T["drop_max_share"] * len(su):
+                notes_on_subset = len(extra) > T["drop_max_share"] * len(sd)   # "upstream" covers only part of it: a review or plan, not its source
+                if dropped and not notes_on_subset and len(dropped) <= T["drop_max_share"] * len(su):
                     ex = ", ".join(dropped[:6]) + (f" and {len(dropped) - 6} more" if len(dropped) > 6 else "")
                     ln = up.lines.get(dropped[0])
                     out.append(Finding("C5", DEFECT, f"{len(dropped)} row{'s' if len(dropped) != 1 else ''} dropped between two files",
@@ -989,9 +1012,9 @@ def c5_dropped_rows(f: Folder, T) -> list[Finding]:
 
 # ---------------------------------------------------------------- placeholders
 
-PH_DEFECT = re.compile(r"\{\{\s*[\w.\-]+\s*\}\}|\bPLACEHOLDER\b|lorem ipsum|\[(?:MISSING|INSERT|TBD|TODO)[^\]]{0,40}\]|"
+PH_DEFECT = re.compile(r"\{\{\s*[\w.\-]+\s*\}\}|(?-i:\bPLACEHOLDER\b)|\[placeholder[^\]]{0,40}\]|lorem ipsum|\[(?:MISSING|INSERT|TBD|TODO)[^\]]{0,40}\]|"
                        r"<(?:missing|placeholder|insert[^>]{0,30})>|\bundefined\b|\bNaN\b", re.I)
-PH_QUESTION = re.compile(r"\bTODO\b|\bTBD\b|\bFIXME\b|\bXXX\b")
+PH_QUESTION = re.compile(r"\bTODO\b|\bTBD\b|\bFIXME\b|\bXXX\b|\bplaceholder\b")
 
 
 def c6_placeholders(f: Folder) -> list[Finding]:
@@ -1178,6 +1201,29 @@ def build_md(f: Folder, findings: list[Finding], secs: float, opts, brief: dict 
     return "\n".join(L)
 
 
+def merge_copies(findings: list[Finding]) -> list[Finding]:
+    """The same fault found in two copies of a file (work/ and output/, say) is one finding, with the copy listed."""
+    out, seen = [], {}
+    for x in findings:
+        if x.status not in (DEFECT, QUESTION) or not x.files:
+            out.append(x)
+            continue
+        k = (x.check, x.status, x.title, x.how.replace(x.files[0], ""), Path(x.files[0]).name)
+        if k in seen:
+            first = seen[k]
+            extra = [y for y in x.files if y not in first.files]
+            if extra:
+                first.files += extra[:1]
+                base = first.verify.split(" Same fault in the copy:")[0].split(" Same fault in the copies:")[0]
+                copies = [y for y in first.files if Path(y).name == Path(first.files[0]).name and y != first.files[0]]
+                if copies:
+                    first.verify = base + (" Same fault in the copy: " if len(copies) == 1 else " Same fault in the copies: ") + ", ".join(copies[:4]) + "."
+            continue
+        seen[k] = x
+        out.append(x)
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Trace triage: zero-token seam checks on a folder-based pipeline.")
     ap.add_argument("folder")
@@ -1225,6 +1271,7 @@ def main(argv=None) -> int:
             name = getattr(fn, "__name__", "check")
             findings.append(Finding("C?", CNR, "a check crashed", wrong=f"Not checked: {type(ex).__name__}: {ex}.",
                                     how="Triage bug, not a pipeline fault.", connects="", verify="Run again with the same folder and send the output to Trace.", severity=5))
+    findings = merge_copies(findings)
     secs = time.time() - t0
 
     out_dir = Path(opts.out).expanduser() if opts.out else default_out(f.root)
