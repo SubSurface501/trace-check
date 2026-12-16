@@ -1,0 +1,55 @@
+# Public trace-check repo CI (copied to .github/workflows/tests.yml by tools/make_public_skill.py).
+# Runs the triage tests on Windows, macOS and Linux, on the oldest and newest Python
+# the skill supports, with ffmpeg and without it (the "could not run" paths).
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · Python ${{ matrix.python }}${{ matrix.ffmpeg && '' || ' · no ffmpeg' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.9", "3.13"]
+        ffmpeg: [true]
+        include:
+          - os: ubuntu-latest
+            python: "3.13"
+            ffmpeg: false
+          - os: windows-latest
+            python: "3.13"
+            ffmpeg: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install ffmpeg (Linux)
+        if: matrix.ffmpeg && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install ffmpeg (macOS)
+        if: matrix.ffmpeg && runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install ffmpeg (Windows)
+        if: matrix.ffmpeg && runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+      - name: Hide any preinstalled ffmpeg
+        if: ${{ !matrix.ffmpeg }}
+        shell: bash
+        run: |
+          for t in ffmpeg ffprobe; do
+            while p="$(command -v "$t")"; do mv "$p" "$p.hidden"; hash -r; done
+          done
+          ! command -v ffmpeg
+      - name: Tests
+        run: python -m unittest discover -s tests -t . -v

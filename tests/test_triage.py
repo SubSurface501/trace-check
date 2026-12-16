@@ -220,5 +220,99 @@ class NoFfmpeg(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+
+class MessyMachineTests(unittest.TestCase):
+    """Folders as they look on other people's machines: skipped folders, big and UTF-16 logs, git quirks."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="trace_messy_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_files_in_skipped_and_hidden_folders_are_not_missing(self):
+        (self.dir / "old").mkdir()
+        (self.dir / ".cache").mkdir()
+        (self.dir / "old" / "clip1.wav").write_bytes(b"RIFF" + b"\0" * 400)
+        (self.dir / ".cache" / "emb.json").write_text("{}", encoding="utf-8")
+        (self.dir / "cues.json").write_text(json.dumps({"clips": ["old/clip1.wav", ".cache/emb.json", "clips/gone.wav"]}),
+                                            encoding="utf-8")
+        f = by(run(self.dir), "C1", "defect")
+        self.assertEqual(len(f), 1, json.dumps(f))
+        self.assertIn("gone.wav", f[0]["how"])
+        self.assertNotIn("clip1.wav", f[0]["how"])
+        self.assertNotIn("emb.json", f[0]["how"])
+
+    def test_files_past_the_file_limit_are_not_missing(self):
+        (self.dir / "data").mkdir()
+        names = [f"data/part_{i}.json" for i in range(6)]
+        for n in names:
+            (self.dir / n).write_text("{}", encoding="utf-8")
+        (self.dir / "cues.json").write_text(json.dumps(names), encoding="utf-8")
+        old = triage.MAX_FILES
+        triage.MAX_FILES = 2          # cues.json (root files come first) and one part; the other five go unwalked
+        try:
+            d = run(self.dir)
+        finally:
+            triage.MAX_FILES = old
+        self.assertFalse(by(d, "C1", "defect"), json.dumps(by(d, "C1")))
+
+    def test_error_at_the_end_of_a_big_log(self):
+        with open(self.dir / "big.log", "w", encoding="utf-8") as fh:
+            fh.write("step ok\n" * 500_000)
+            fh.write("Traceback (most recent call last):\nRuntimeError: died\n")
+        f = by(run(self.dir), "C4", "defect")
+        self.assertTrue(any(x["title"] == "a step ended on an error" for x in f), json.dumps(f))
+        self.assertIn("line 500002", f[0]["how"])
+
+    def test_error_at_the_end_of_a_log_past_the_whole_read_limit(self):
+        old = (triage.LOG_MAX, triage.LOG_TAIL)
+        triage.LOG_MAX, triage.LOG_TAIL = 100_000, 20_000
+        try:
+            with open(self.dir / "huge.log", "w", encoding="utf-8") as fh:
+                fh.write("step ok\n" * 30_000)
+                fh.write("Traceback (most recent call last):\nRuntimeError: died\n")
+            f = by(run(self.dir), "C4", "defect")
+        finally:
+            triage.LOG_MAX, triage.LOG_TAIL = old
+        self.assertTrue(f, "an error at the end of a log over the size limit must still be found")
+        self.assertIn("line 30002", f[0]["how"])
+
+    def test_utf16_log_from_powershell(self):
+        (self.dir / "run.log").write_text("starting\nTraceback (most recent call last):\nValueError: boom\n", encoding="utf-16")
+        f = by(run(self.dir), "C4", "defect")
+        self.assertTrue(f and "ValueError" in f[0]["how"], json.dumps(f))
+
+    def test_utf16_log_without_bom(self):
+        (self.dir / "run.log").write_bytes("starting\nERROR: boom\n".encode("utf-16-le"))
+        self.assertTrue(by(run(self.dir), "C4", "defect"))
+
+    def test_unreadable_log_is_could_not_run_not_pass(self):
+        (self.dir / "run.log").write_bytes(bytes(range(256)) * 20)
+        d = run(self.dir)
+        self.assertFalse(by(d, "C4", "pass"))
+        self.assertTrue(by(d, "C4", "could_not_run"))
+
+    def test_changed_outside_git_says_so(self):
+        out = Path(tempfile.mkdtemp(prefix="trace_out_"))
+        err = io.StringIO()
+        from contextlib import redirect_stderr
+        with redirect_stderr(err), redirect_stdout(io.StringIO()):
+            rc = triage.main([str(self.dir), "--changed", "--out", str(out)])
+        shutil.rmtree(out, ignore_errors=True)
+        self.assertEqual(rc, 2)
+        self.assertIn("git", err.getvalue())
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_changed_includes_non_ascii_and_spaced_names(self):
+        import subprocess
+        subprocess.run(["git", "init", "-q", str(self.dir)], check=True)
+        (self.dir / "output").mkdir()
+        (self.dir / "output" / "café notes.md").write_text("[TODO] {{guest_name}}\n", encoding="utf-8")
+        d = run(self.dir, "--changed")
+        self.assertEqual(d["scope"], "changed")
+        self.assertTrue([x for x in by(d, "C6", "defect") if "café notes.md" in x["wrong"]], json.dumps(by(d, "C6")))
+
 if __name__ == "__main__":
     unittest.main()

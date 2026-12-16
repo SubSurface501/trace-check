@@ -80,6 +80,8 @@ KEY_NAMES = {"id", "#", "no", "line", "line_id", "lineid", "line #", "key", "slu
              "cue", "cue_id", "shot", "shot_id", "scene", "scene_id", "item_id", "uid", "uuid",
              "sku", "record_id", "email", "segment", "segment_id", "slot", "slot_id", "clip_id", "chunk_id"}
 TEXT_MAX = 3_000_000     # bytes read from one text file
+LOG_MAX = 50_000_000     # logs up to this size are read whole; past it, only the tail
+LOG_TAIL = 8_000_000
 TABLE_MAX = 5_000_000
 MAX_FILES = 30_000
 
@@ -131,13 +133,16 @@ class Folder:
         self.truncated = False
         self.scope: set[Path] | None = None   # None = whole folder
         self._text: dict[Path, str | None] = {}
+        self.skipped_dirs = 0                  # folders not walked (SKIP_DIRS and hidden ones)
         self.refs: dict[Path, list[tuple[int, str]]] = {}      # file -> [(line, ref)]
         self.referrers: dict[str, list[tuple[Path, int]]] = {}  # basename -> [(file, line)]
         self._walk()
 
     def _walk(self):
         for dp, dns, fns in os.walk(self.root):
-            dns[:] = [d for d in dns if d.lower() not in SKIP_DIRS and not d.startswith(".")]
+            keep = [d for d in dns if d.lower() not in SKIP_DIRS and not d.startswith(".")]
+            self.skipped_dirs += len(dns) - len(keep)
+            dns[:] = keep
             self.dirs.add(self.key(Path(dp)))
             for fn in fns:
                 p = Path(dp) / fn
@@ -162,10 +167,12 @@ class Folder:
         if k in self.paths or k in self.dirs:
             return True
         try:
-            Path(k).relative_to(self.key(self.root))
-            return False                     # inside the folder and not in the inventory
+            rel = Path(k).relative_to(self.key(self.root))
         except ValueError:
             return Path(p).exists()          # outside the folder: ask the disk
+        if self.truncated or any(part.lower() in SKIP_DIRS or part.startswith(".") for part in rel.parts[:-1]):
+            return Path(p).exists()          # in a folder triage doesn't walk, or past the file limit: ask the disk
+        return False                         # inside the walked folder and not in the inventory
 
     def size(self, p: Path) -> int:
         return self.stats.get(p, (0, 0))[0]
@@ -185,15 +192,47 @@ class Folder:
     def text(self, p: Path) -> str | None:
         if p not in self._text:
             try:
+                if not p.is_file():
+                    raise OSError("not a regular file")
                 with open(p, "rb") as fh:
                     raw = fh.read(TEXT_MAX)
-                if b"\x00" in raw[:4096]:
-                    self._text[p] = None
-                else:
-                    self._text[p] = raw.decode("utf-8-sig", errors="replace")
+                self._text[p] = decode_text(raw)
             except OSError:
                 self._text[p] = None
         return self._text[p]
+
+    def log_lines(self, p: Path) -> tuple[list[str], int] | None:
+        """All lines of a log, or for a log over LOG_MAX its last LOG_TAIL bytes, with the
+        number of lines before them (so line numbers stay true). None if it isn't text."""
+        try:
+            if not p.is_file():
+                return None
+            size = p.stat().st_size
+            with open(p, "rb") as fh:
+                head = fh.read(4096)
+                enc = text_encoding(head)
+                if enc is None:
+                    return None
+                if size <= LOG_MAX:
+                    fh.seek(0)
+                    return decode_text(fh.read(), enc).splitlines(), 0
+                start = size - LOG_TAIL
+                if enc.startswith(("utf-16", "utf-32")):
+                    start -= start % (4 if enc.startswith("utf-32") else 2)
+                fh.seek(0)
+                nl = "\n".encode(enc.replace("-sig", ""))
+                before, left = 0, start
+                while left > 0:
+                    chunk = fh.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    before += chunk.count(nl)
+                    left -= len(chunk)
+                fh.seek(start)
+                lines = decode_text(fh.read(), enc).splitlines()
+                return lines[1:], before + 1          # the first line is cut partway
+        except (OSError, LookupError):
+            return None
 
     def ext(self, p: Path) -> str:
         return p.suffix.lower()
@@ -201,6 +240,38 @@ class Folder:
     def in_output_dir(self, p: Path) -> bool:
         parts = [x.lower() for x in Path(self.rel(p)).parts[:-1]]
         return any(x in OUTPUT_DIR_NAMES or x.endswith("_output") or x.endswith("_out") for x in parts)
+
+
+BOMS = [(b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be"), (b"\xff\xfe", "utf-16-le"),
+        (b"\xfe\xff", "utf-16-be"), (b"\xef\xbb\xbf", "utf-8-sig")]
+
+
+def text_encoding(head: bytes) -> str | None:
+    """The encoding of a text file from its first bytes: UTF-16 or UTF-32 when a byte-order mark
+    or the pattern of zero bytes says so (Windows PowerShell's `>` and Excel's "Unicode text"
+    write UTF-16), otherwise UTF-8. None for binary."""
+    for bom, enc in BOMS:
+        if head.startswith(bom):
+            return enc
+    sample = head[:4096]
+    if b"\x00" not in sample:
+        return "utf-8-sig"
+    if len(sample) >= 8:
+        odd, even = sample[1::2], sample[0::2]
+        if odd.count(0) > 0.4 * len(odd) and even.count(0) < 0.05 * len(even):
+            return "utf-16-le"
+        if even.count(0) > 0.4 * len(even) and odd.count(0) < 0.05 * len(odd):
+            return "utf-16-be"
+    return None
+
+
+def decode_text(raw: bytes, enc: str | None = None) -> str | None:
+    enc = enc or text_encoding(raw[:4096])
+    if enc is None:
+        return None
+    if enc.startswith(("utf-16", "utf-32")):
+        raw = raw[:len(raw) - len(raw) % (4 if enc.startswith("utf-32") else 2)]
+    return raw.decode(enc, errors="replace").lstrip("\ufeff")
 
 
 # ---------------------------------------------------------------- references
@@ -679,7 +750,7 @@ BAD_STATUS = {"failed", "fail", "error", "fallback", "refused", "stopped", "kill
 
 
 def c4_unfinished(f: Folder) -> list[Finding]:
-    out, seen_logs, seen_events = [], 0, 0
+    out, seen_logs, seen_events, unread = [], 0, 0, []
     for p in f.files:
         if not f.in_scope(p):
             continue
@@ -693,18 +764,14 @@ def c4_unfinished(f: Folder) -> list[Finding]:
             continue
         if not LOG_NAMES.search(name):
             continue
-        try:
-            if f.size(p) > 50_000_000:
-                continue
-        except OSError:
+        got = f.log_lines(p)
+        if got is None:
+            unread.append(p)
             continue
-        t = f.text(p)
-        if t is None:
-            continue
+        lines, before = got
         seen_logs += 1
-        lines = t.splitlines()
         tail = lines[-40:]
-        base = len(lines) - len(tail)
+        base = before + len(lines) - len(tail)
         last_err = None
         for i, line in enumerate(tail):
             if ERR_PAT.search(line):
@@ -719,7 +786,7 @@ def c4_unfinished(f: Folder) -> list[Finding]:
                 verify=f"Open {f.rel(p)} at line {ln}.", severity=65, files=[f.rel(p)],
                 investigate="Read the error, find which step and which output it hit, and whether that output was rebuilt later.",
                 assumption="A log that ends on an error means its step didn't finish."))
-        fb = [(i + 1, l.strip()) for i, l in enumerate(lines) if FALLBACK_PAT.search(l)]
+        fb = [(before + i + 1, l.strip()) for i, l in enumerate(lines) if FALLBACK_PAT.search(l)]
         if fb:
             ln, txt = fb[0]
             out.append(Finding("C4", DEFECT if len(fb) <= 50 else QUESTION, "a step took a fallback",
@@ -730,6 +797,13 @@ def c4_unfinished(f: Folder) -> list[Finding]:
                 verify=f"Open {f.rel(p)} at line {ln} (search for 'fallback' or 'skip').", severity=58, files=[f.rel(p)],
                 investigate="Find what was substituted or skipped and which output carries the substitute.",
                 assumption="A fallback or skip written in a log is a fault unless a document says it's expected."))
+    if unread:
+        out.append(Finding("C4", CNR, f"{len(unread)} log{'s' if len(unread) != 1 else ''} not read",
+            wrong=f"Not checked: {', '.join(f.rel(x) for x in unread[:3])}{' and more' if len(unread) > 3 else ''} "
+                  "couldn't be read as text, so whether those steps finished has no verdict.",
+            how="The log check needs readable text. These files look binary or couldn't be opened.",
+            connects="Logs → the steps that wrote them.",
+            verify=f"Open {f.rel(unread[0])} in a text editor.", severity=20, files=[f.rel(x) for x in unread[:5]]))
     if not out:
         if not seen_logs and not seen_events:
             return [Finding("C4", EMPTY, "steps that never finished",
@@ -1066,20 +1140,33 @@ def c6_placeholders(f: Folder) -> list[Finding]:
 
 # ---------------------------------------------------------------- scope: changed / focus
 
-def changed_scope(f: Folder, since_hours: float | None, use_git: bool) -> set[Path] | None:
+def changed_scope(f: Folder, since_hours: float | None, use_git: bool) -> set[Path]:
+    """Files git reports as changed or new (--changed) and files modified in the last N hours.
+    Raises RuntimeError when --changed was asked for and git can't answer, so the scan never
+    quietly covers nothing."""
     picked: set[Path] = set()
     if use_git:
         try:
-            r = subprocess.run(["git", "-C", str(f.root), "status", "--porcelain", "--untracked-files=all"],
+            r = subprocess.run(["git", "-C", str(f.root), "status", "--porcelain", "-z", "--untracked-files=all"],
                                capture_output=True, timeout=30)
-            if r.returncode == 0:
-                top = subprocess.run(["git", "-C", str(f.root), "rev-parse", "--show-toplevel"],
-                                     capture_output=True, timeout=30).stdout.decode().strip()
-                for line in r.stdout.decode(errors="replace").splitlines():
-                    path = line[3:].split(" -> ")[-1].strip().strip('"')
-                    picked.add((Path(top) / path).resolve())
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+            top = subprocess.run(["git", "-C", str(f.root), "rev-parse", "--show-toplevel"],
+                                 capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            raise RuntimeError(f"git didn't run ({ex}). Use --since-hours instead.")
+        if r.returncode != 0 or top.returncode != 0:
+            raise RuntimeError("this folder isn't in a git repository, so --changed has nothing to go on. "
+                               "Use --since-hours N instead.")
+        root = Path(top.stdout.decode("utf-8", errors="replace").strip())
+        items = r.stdout.decode("utf-8", errors="replace").split("\0")
+        i = 0
+        while i < len(items):
+            entry = items[i]
+            i += 1
+            if len(entry) < 4:
+                continue
+            picked.add((root / entry[3:]).resolve())
+            if entry[0] in "RC":          # a rename or copy: the next item is the old path
+                i += 1
     if since_hours:
         cut = time.time() - since_hours * 3600
         for p in f.files:
@@ -1149,7 +1236,9 @@ def build_md(f: Folder, findings: list[Finding], secs: float, opts, brief: dict 
     L = [f"# Trace triage: {f.root.name}",
          "",
          f"Folder: `{f.root}`  ",
-         f"Scanned {len(f.files)} files{' (stopped at the limit)' if f.truncated else ''} in {secs:.1f} s, zero tokens. "
+         f"Scanned {len(f.files)} files{' (stopped at the limit)' if f.truncated else ''} in {secs:.1f} s, zero tokens"
+         + (f", skipping {f.skipped_dirs} folder{'s' if f.skipped_dirs != 1 else ''} for version control, old copies and hidden files" if f.skipped_dirs else "")
+         + ". "
          f"Scope: {'focus on ' + brief['target'] if brief else ('changed files only' if f.scope is not None else 'whole folder')}.  ",
          f"Result: {counts[DEFECT]} defect{'s' if counts[DEFECT] != 1 else ''}, {counts[QUESTION]} question{'s' if counts[QUESTION] != 1 else ''}, "
          f"{counts[CNR]} could not run, {counts[EMPTY]} not measured, {counts[PASS]} passed.",
@@ -1260,7 +1349,11 @@ def main(argv=None) -> int:
             return 2
         f.scope, brief = focus_scope(f, target)
     elif opts.changed or opts.since_hours:
-        f.scope = changed_scope(f, opts.since_hours, opts.changed)
+        try:
+            f.scope = changed_scope(f, opts.since_hours, opts.changed)
+        except RuntimeError as ex:
+            print(f"--changed: {ex}", file=sys.stderr)
+            return 2
 
     findings: list[Finding] = []
     for fn in (lambda: c1_missing_refs(f), lambda: c2_empty_partial(f), lambda: c3_audio(f, opts, T),
