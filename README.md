@@ -55,6 +55,6 @@ python scripts/triage.py <folder> [--focus <file>] [--changed] [--since-hours N]
 
 ## Contact
 
-Contact: jacob.ecommerce@gmail.com
+Contact: jacob.ecommerce+trace@gmail.com
 
 Write for questions, a finding that looks wrong, or help applying Trace to your own pipeline.

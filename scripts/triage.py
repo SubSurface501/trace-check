@@ -41,7 +41,7 @@ import wave
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.1.3"
 PASS, DEFECT, EMPTY, CNR, QUESTION = "pass", "defect", "empty", "could_not_run", "question"
 LABEL = {PASS: "PASS", DEFECT: "DEFECT", EMPTY: "NOT MEASURED", CNR: "COULD NOT RUN", QUESTION: "QUESTION"}
 
