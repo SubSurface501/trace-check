@@ -1005,16 +1005,111 @@ VERSION_BITS = re.compile(r"(?:[_\-. ]?(?:v\d+[a-z]?|draft\d*[a-z]?|final|copy|o
 
 def same_doc_family(a: Path, b: Path) -> bool:
     """trace_scoping_draft2.md vs trace_scoping.md, script_v12.md vs script_v13.md: versions, not stages."""
+    if a.name.lower() == b.name.lower():
+        # raw/orders.csv -> clean/orders.csv is a hand-off between stages; v041/x.md vs v042/x.md or draft/x.md is a version
+        return a.parent == b.parent or any(VERSION_BITS.fullmatch(d.name) for d in (a.parent, b.parent))
     na, nb = VERSION_BITS.sub("", a.stem.lower()), VERSION_BITS.sub("", b.stem.lower())
-    return a.name.lower() == b.name.lower() or (na == nb and na != "")
+    return na == nb and na != ""
+
+
+def _repeated_ids(f: Folder) -> list[Finding]:
+    """The same id twice in an output table: a duplicate send, a row written twice by a retry."""
+    out = []
+    for p in f.files:
+        if not f.in_scope(p) or not f.in_output_dir(p) or f.ext(p) not in (".csv", ".tsv"):
+            continue
+        try:
+            if f.size(p) > TABLE_MAX:
+                continue
+        except OSError:
+            continue
+        t = f.text(p)
+        if not t:
+            continue
+        try:
+            rows = list(csv.reader(io.StringIO(t), delimiter="\t" if f.ext(p) == ".tsv" else _sniff(t)))
+        except csv.Error:
+            continue
+        if len(rows) < 4:
+            continue
+        head = [h.strip().lower() for h in rows[0]]
+        k = next((i for i, h in enumerate(head) if h in KEY_NAMES or (h.endswith("_id") and i == 0)), None)
+        if k is None:
+            continue
+        seen: dict[str, int] = {}
+        dup: list[tuple[str, int, int]] = []
+        for n, r in enumerate(rows[1:], 2):
+            v = r[k].strip() if k < len(r) else ""
+            if not v:
+                continue
+            if v in seen:
+                dup.append((v, seen[v], n))
+            else:
+                seen[v] = n
+        if dup and len(dup) <= 0.2 * len(seen):
+            v, a, b = dup[0]
+            out.append(Finding("C5", QUESTION, f"{len(dup)} {head[k]} value{'s' if len(dup) != 1 else ''} listed twice in an output",
+                wrong=f"{p.name} lists {head[k]} {v} twice (lines {a} and {b}). If each row is a send, a charge or a delivery, it happened twice.",
+                how=f"No written rule. Reality: {len(dup)} repeated {head[k]} value{'s' if len(dup) != 1 else ''} among {len(seen)}.",
+                connects=_users(f, p), verify=f"Open {f.rel(p)} at lines {a} and {b}.", severity=40, files=[f.rel(p)],
+                investigate="Find whether the step that writes this file was retried or rerun without checking what it had already done.",
+                assumption=f"Each {head[k]} appears once in {p.name}."))
+    return out
+
+
+FLAG_COL = re.compile(r"is_(?:test|excluded|deleted|duplicate|spam|internal)|test|exclude[d]?|skip(?:ped)?|deleted|drop(?:ped)?|is_dupe")
+REASON_COLS = {"reason", "why", "excluded_reason", "exclusion_reason", "skip_reason", "drop_reason", "reject_reason",
+               "filter_reason", "removed_reason", "excluded_because"}
+
+
+def explained_ids(f: Folder) -> dict[str, str]:
+    """Values listed in a table that has a reason column (excluded.csv, rejects.jsonl...): rows left out on purpose."""
+    out: dict[str, str] = {}
+    for p in f.files:
+        e = f.ext(p)
+        if e not in (".csv", ".tsv", ".jsonl"):
+            continue
+        try:
+            if f.size(p) > TABLE_MAX or f.size(p) == 0:
+                continue
+        except OSError:
+            continue
+        t = f.text(p)
+        if not t:
+            continue
+        try:
+            if e == ".jsonl":
+                rows = [o for o in (json.loads(l) for l in t.splitlines() if l.strip().startswith("{")) if isinstance(o, dict)]
+            else:
+                rows = list(csv.DictReader(io.StringIO(t), delimiter="\t" if e == ".tsv" else _sniff(t)))
+        except (csv.Error, json.JSONDecodeError, UnicodeError):
+            continue
+        if rows and e != ".jsonl":
+            # a flag column that marks rows to leave out (is_test, exclude, skip, deleted): a filter by design
+            head = list(rows[0].keys())
+            flags = [h for h in head if h and FLAG_COL.fullmatch(h.strip().lower())]
+            k = _pick_key(head, [[str(r.get(h) or "") for h in head] for r in rows]) if flags else None
+            if k is not None:
+                for r in rows:
+                    on = [h for h in flags if str(r.get(h) or "").strip().lower() in ("1", "true", "yes", "y", "x")]
+                    if on and r.get(head[k]):
+                        out.setdefault(str(r[head[k]]).strip(), f"{f.rel(p)}: {on[0]} is set")
+        for r in rows:
+            why = next((str(v) for k, v in r.items() if k and str(k).strip().lower() in REASON_COLS and v not in (None, "")), None)
+            if why:
+                for k, v in r.items():
+                    if k and str(k).strip().lower() not in REASON_COLS and v not in (None, ""):
+                        out.setdefault(str(v).strip(), f"{f.rel(p)}: {why}")
+    return out
 
 
 def c5_dropped_rows(f: Folder, T) -> list[Finding]:
     tables = [t for t in load_tables(f) if not all(re.fullmatch(r"\(?\d{1,5}[.)]?", x) for x in t.ids)]   # row numbers aren't identities
     if len(tables) < 2:
-        return [Finding("C5", EMPTY, "dropped rows",
+        return _repeated_ids(f) or [Finding("C5", EMPTY, "dropped rows",
                         wrong="Not measured: fewer than two tables here share an id column, so there's no hand-off to compare.")]
     out, pairs = [], 0
+    why = explained_ids(f)
     by_key: dict[str, list[Table]] = {}
     for t in tables:
         by_key.setdefault(t.key, []).append(t)
@@ -1042,7 +1137,7 @@ def c5_dropped_rows(f: Folder, T) -> list[Finding]:
                     up, down = (a, b) if ma <= mb else (b, a)
                 stale = f.mtime(down.path) < f.mtime(up.path) - 1
                 su, sd = set(up.ids), set(down.ids)
-                dropped = [x for x in up.ids if x not in sd]
+                dropped = [x for x in up.ids if x not in sd and x not in why]
                 extra = [x for x in down.ids if x not in su]
                 notes_on_subset = len(extra) > T["drop_max_share"] * len(sd)   # "upstream" covers only part of it: a review or plan, not its source
                 if dropped and not notes_on_subset and len(dropped) <= T["drop_max_share"] * len(su):
@@ -1075,7 +1170,7 @@ def c5_dropped_rows(f: Folder, T) -> list[Finding]:
         k = x.files[1]
         if k not in best or x.severity < best[k].severity:
             best[k] = x
-    out = list(best.values()) + rest
+    out = list(best.values()) + rest + _repeated_ids(f)
     if not out:
         if pairs == 0:
             return [Finding("C5", EMPTY, "dropped rows",
@@ -1087,6 +1182,8 @@ def c5_dropped_rows(f: Folder, T) -> list[Finding]:
 # ---------------------------------------------------------------- placeholders
 
 PH_DEFECT = re.compile(r"\{\{\s*[\w.\-]+\s*\}\}|(?-i:\bPLACEHOLDER\b)|\[placeholder[^\]]{0,40}\]|lorem ipsum|\[(?:MISSING|INSERT|TBD|TODO)[^\]]{0,40}\]|"
+                       r"\[citation needed\]|(?-i:\[YOUR [A-Z][A-Z ]{1,30}\])|"
+                       r"(?-i:\[(?:[A-Z]+ ){0,3}(?:NAME|GUEST|DATE|COMPANY|CLIENT|LINK|URL|EMAIL|TITLE|AMOUNT|PRICE|NUMBER|ADDRESS)(?: [A-Z]+){0,3}\])|"
                        r"<(?:missing|placeholder|insert[^>]{0,30})>|\bundefined\b|\bNaN\b", re.I)
 PH_QUESTION = re.compile(r"\bTODO\b|\bTBD\b|\bFIXME\b|\bXXX\b|\bplaceholder\b")
 

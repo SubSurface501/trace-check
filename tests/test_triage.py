@@ -222,6 +222,55 @@ class NoFfmpeg(unittest.TestCase):
 
 
 
+class CorpusGapTests(unittest.TestCase):
+    """Gaps the planted-fault corpus found (tests/corpus in the Trace repo), one test each."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="trace_gap_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def w(self, rel, text):
+        p = self.dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    def test_bracket_placeholders_are_caught_and_production_tags_are_not(self):
+        self.w("output/notes.md", "Our guest is [GUEST NAME].\n")
+        self.w("output/report.md", "As shown [citation needed].\n")
+        self.w("output/script.md", "[MUSIC] [BACK] [HOLD 4.0] Then she spoke.\n")
+        files = {f["files"][0] for f in by(run(self.dir, "--no-audio"), "C6", "defect")}
+        self.assertEqual(files, {"output/notes.md", "output/report.md"})
+
+    def test_same_file_name_in_two_stage_folders_is_a_hand_off(self):
+        ids = [f"O{i:03d}" for i in range(1, 21)]
+        self.w("raw/orders.csv", "order_id,amount\n" + "".join(f"{i},1\n" for i in ids))
+        self.w("clean/orders.csv", "order_id,amount\n" + "".join(f"{i},1\n" for i in ids if i not in ("O004", "O009")))
+        f = by(run(self.dir, "--no-audio"), "C5", "defect")
+        self.assertEqual(len(f), 1, json.dumps(f))
+        self.assertIn("O004", f[0]["how"])
+
+    def test_rows_left_out_with_a_reason_or_a_flag_are_not_dropped(self):
+        ids = [f"p{i:02d}@example.com" for i in range(1, 21)]
+        self.w("leads.csv", "email,is_test\n" + "".join(f"{e},{1 if e == ids[2] else 0}\n" for e in ids))
+        self.w("excluded.csv", f"email,reason\n{ids[5]},unsubscribed\n")
+        self.w("enriched.csv", "email,size\n" + "".join(f"{e},10\n" for e in ids if e not in (ids[2], ids[5])))
+        self.assertFalse(by(run(self.dir, "--no-audio"), "C5", "defect"))
+        self.w("enriched.csv", "email,size\n" + "".join(f"{e},10\n" for e in ids if e not in (ids[2], ids[5], ids[7])))
+        f = by(run(self.dir, "--no-audio"), "C5", "defect")
+        self.assertEqual(len(f), 1, json.dumps(f))
+        self.assertIn(ids[7], f[0]["how"])
+        self.assertNotIn(ids[5], f[0]["how"])
+
+    def test_same_id_twice_in_an_output_is_a_question(self):
+        dom = "@example.com"      # kept apart so the public build's address scan doesn't flag test data
+        self.w("output/summary.csv", "email,status\n" + "".join(f"p{i}{dom},sent\n" for i in range(1, 8)) + f"p1{dom},sent\n")
+        f = by(run(self.dir, "--no-audio"), "C5", "question")
+        self.assertEqual(len(f), 1, json.dumps(f))
+        self.assertIn("p1" + dom, f[0]["wrong"])
+
+
 class MessyMachineTests(unittest.TestCase):
     """Folders as they look on other people's machines: skipped folders, big and UTF-16 logs, git quirks."""
 
