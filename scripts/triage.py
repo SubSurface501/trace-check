@@ -453,6 +453,7 @@ def _ref_targets(f: Folder, src: Path, refs):
 def c2_empty_partial(f: Folder) -> list[Finding]:
     out = []
     checked = 0
+    too_big: list[Path] = []
     for p in f.files:
         if not f.in_scope(p):
             continue
@@ -492,6 +493,8 @@ def c2_empty_partial(f: Folder) -> list[Finding]:
             except OSError:
                 pass
         if size > TABLE_MAX:
+            if e in (".json", ".jsonl", ".csv", ".tsv"):
+                too_big.append(p)
             continue
         if e == ".json":
             t = f.text(p)
@@ -543,10 +546,16 @@ def c2_empty_partial(f: Folder) -> list[Finding]:
                                    f"{len(bad)} row{'s' if len(bad) != 1 else ''} in {p.name} {'have' if len(bad) != 1 else 'has'} a different number of cells from the header, so values land in the wrong column or the row is cut short.",
                                    f"Rule: every row has the header's {width} columns. Reality: row {ln} has {n}.", 50,
                                    verify=f"Open {f.rel(p)} at line {ln}."))
-    if not out:
+    if too_big:
+        out.append(Finding("C2", EMPTY, f"{len(too_big)} large data file{'s' if len(too_big) != 1 else ''} not parsed",
+            wrong=f"Not measured: {', '.join(f.rel(x) for x in too_big[:3])}{' and more' if len(too_big) > 3 else ''} "
+                  f"{'are' if len(too_big) != 1 else 'is'} over {TABLE_MAX // 1_000_000} MB, so whether {'they parse' if len(too_big) != 1 else 'it parses'} wasn't checked "
+                  "(empty and temp-file checks did run).",
+            files=[f.rel(x) for x in too_big[:5]]))
+    if not [x for x in out if x.status != EMPTY]:
         if checked == 0:
-            return [Finding("C2", EMPTY, "empty or half-written files", wrong="Not measured: no data, document or media files found.")]
-        return [Finding("C2", PASS, f"empty or half-written files ({checked} checked)")]
+            return out + [Finding("C2", EMPTY, "empty or half-written files", wrong="Not measured: no data, document or media files found.")]
+        return out + [Finding("C2", PASS, f"empty or half-written files ({checked} checked)")]
     return out
 
 
@@ -1208,7 +1217,9 @@ def c6_placeholders(f: Folder) -> list[Finding]:
         hits, qs = [], []
         for i, line in enumerate(t.splitlines(), 1):
             m = PH_DEFECT.search(line)
-            if m and not (e == ".html" and "{{" in m.group(0) and "<script" in t[:200000].lower()):
+            if m and e in DATA and m.group(0).lower() in ("nan", "undefined"):
+                qs.append((i, m.group(0)))          # an empty value in a data file is ordinary; in a document it's a hole
+            elif m and not (e == ".html" and "{{" in m.group(0) and "<script" in t[:200000].lower()):
                 hits.append((i, m.group(0)))
             elif PH_QUESTION.search(line):
                 qs.append((i, PH_QUESTION.search(line).group(0)))
@@ -1337,8 +1348,9 @@ def build_md(f: Folder, findings: list[Finding], secs: float, opts, brief: dict 
          + (f", skipping {f.skipped_dirs} folder{'s' if f.skipped_dirs != 1 else ''} for version control, old copies and hidden files" if f.skipped_dirs else "")
          + ". "
          f"Scope: {'focus on ' + brief['target'] if brief else ('changed files only' if f.scope is not None else 'whole folder')}.  ",
-         f"Result: {counts[DEFECT]} defect{'s' if counts[DEFECT] != 1 else ''}, {counts[QUESTION]} question{'s' if counts[QUESTION] != 1 else ''}, "
-         f"{counts[CNR]} could not run, {counts[EMPTY]} not measured, {counts[PASS]} passed.",
+         f"Result: flagged {counts[DEFECT]} likely defect{'s' if counts[DEFECT] != 1 else ''} and {counts[QUESTION]} question{'s' if counts[QUESTION] != 1 else ''} to investigate; "
+         f"{counts[CNR]} could not run, {counts[EMPTY]} not measured, {counts[PASS]} passed. "
+         "A flag is a lead, not a verdict: the investigation confirms or drops each one.",
          ""]
     if top:
         L += ["## Investigate next (top " + str(len(top)) + ")", ""]

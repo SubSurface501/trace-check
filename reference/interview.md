@@ -26,7 +26,7 @@ Write each one into `interview.yaml` as an entry with `block: 0`, `asked_from: s
 
 ## How to ask
 
-- One question at a time. Show the evidence first: the full absolute path, what was measured, and the relevant lines quoted in full. Offer to open the file in the person's default app (`Start-Process` on Windows, `open` on macOS, `xdg-open` on Linux); never edit it.
+- One question at a time. Show the evidence first: the full absolute path, what was measured, and the relevant lines quoted in full. Offer to open the file: media, data and documents in the person's default app (`Start-Process` on Windows, `open` on macOS, `xdg-open` on Linux); scripts, HTML and files with no extension as plain text only (`notepad`, `open -t`, `$EDITOR`), because a default app can run them. Never edit it.
 - Ask about the **last time**, not "usually".
 - After any rule: "How would you know it was broken?" If there's no way to tell, it isn't a rule yet.
 - For any number, **bracket it**: "Is 2 s wrong? Is 0.5 s?" Then narrow.

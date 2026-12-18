@@ -271,6 +271,37 @@ class CorpusGapTests(unittest.TestCase):
         self.assertIn("p1" + dom, f[0]["wrong"])
 
 
+class ReviewMediumTests(unittest.TestCase):
+    """Medium review items 10 and 18."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="trace_med_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_nan_in_a_data_output_is_a_question_and_in_a_document_a_defect(self):
+        (self.dir / "output").mkdir()
+        (self.dir / "output" / "scores.csv").write_text("id,score\na,0.4\nb,NaN\nc,0.9\n", encoding="utf-8")
+        (self.dir / "output" / "letter.md").write_text("Dear customer, your score is NaN.\n", encoding="utf-8")
+        d = run(self.dir, "--no-audio")
+        self.assertEqual([f["files"][0] for f in by(d, "C6", "defect")], ["output/letter.md"])
+        self.assertEqual([f["files"][0] for f in by(d, "C6", "question")], ["output/scores.csv"])
+        self.assertIn("A flag is a lead, not a verdict", d["_md"])
+
+    def test_a_json_too_big_to_parse_is_not_measured_not_passed(self):
+        (self.dir / "big.json").write_text("[" + ",".join(["1"] * 10) + "]", encoding="utf-8")
+        (self.dir / "ok.json").write_text("[]", encoding="utf-8")
+        old = triage.TABLE_MAX
+        triage.TABLE_MAX = 10
+        try:
+            d = run(self.dir, "--no-audio")
+        finally:
+            triage.TABLE_MAX = old
+        nm = by(d, "C2", "empty")
+        self.assertTrue(any("big.json" in f["wrong"] and "wasn't checked" in f["wrong"] for f in nm), json.dumps(by(d, "C2")))
+
+
 class MessyMachineTests(unittest.TestCase):
     """Folders as they look on other people's machines: skipped folders, big and UTF-16 logs, git quirks."""
 

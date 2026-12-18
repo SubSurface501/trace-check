@@ -13,7 +13,9 @@ Every finding comes as a 4-part card (what's wrong, rule vs reality, how it conn
 
 See a real report from a live run: [examples/sample_report_podcast_live.md](examples/sample_report_podcast_live.md).
 
-It reads your folder and writes nothing in it, except `TRACE_RULES.md` if you say yes at the end. The report goes to `~/trace_reports/`.
+It reads your folder and writes nothing in it, except `TRACE_RULES.md` if you say yes at the end. The report goes to `~/trace_reports/`; it quotes file paths and lines from your folder, so delete old ones when you're done with them.
+
+**What leaves your machine.** The triage script makes no network calls. The interview and the investigation are a normal Claude Code session: the files Claude opens and the lines it quotes are sent to Anthropic like anything else you work on with Claude Code.
 
 ## Install
 
