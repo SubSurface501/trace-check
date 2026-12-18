@@ -41,7 +41,7 @@ import wave
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 PASS, DEFECT, EMPTY, CNR, QUESTION = "pass", "defect", "empty", "could_not_run", "question"
 LABEL = {PASS: "PASS", DEFECT: "DEFECT", EMPTY: "NOT MEASURED", CNR: "COULD NOT RUN", QUESTION: "QUESTION"}
 
@@ -546,6 +546,8 @@ def c2_empty_partial(f: Folder) -> list[Finding]:
                                    f"{len(bad)} row{'s' if len(bad) != 1 else ''} in {p.name} {'have' if len(bad) != 1 else 'has'} a different number of cells from the header, so values land in the wrong column or the row is cut short.",
                                    f"Rule: every row has the header's {width} columns. Reality: row {ln} has {n}.", 50,
                                    verify=f"Open {f.rel(p)} at line {ln}."))
+    out += _stale_in_batch(f)
+    out += _cut_off_docs(f)
     if too_big:
         out.append(Finding("C2", EMPTY, f"{len(too_big)} large data file{'s' if len(too_big) != 1 else ''} not parsed",
             wrong=f"Not measured: {', '.join(f.rel(x) for x in too_big[:3])}{' and more' if len(too_big) > 3 else ''} "
@@ -556,6 +558,83 @@ def c2_empty_partial(f: Folder) -> list[Finding]:
         if checked == 0:
             return out + [Finding("C2", EMPTY, "empty or half-written files", wrong="Not measured: no data, document or media files found.")]
         return out + [Finding("C2", PASS, f"empty or half-written files ({checked} checked)")]
+    return out
+
+
+END_OK = set(".!?:;)]}\"'”’»*_`>|-–—…") | set("0123456789")
+
+
+def _cut_off_docs(f: Folder) -> list[Finding]:
+    """A finished document that stops mid-sentence, mid-link or before its closing tag: a write cut short."""
+    out = []
+    for p in f.files:
+        e = f.ext(p)
+        if not (f.in_scope(p) and f.in_output_dir(p) and e in (".md", ".txt", ".rst", ".html", ".htm")):
+            continue
+        try:
+            if f.size(p) > TEXT_MAX or f.size(p) == 0:
+                continue
+        except OSError:
+            continue
+        t = f.text(p)
+        if not t or not t.strip():
+            continue
+        lines = [x.rstrip() for x in t.splitlines() if x.strip()]
+        last = lines[-1]
+        why = ""
+        if e in (".html", ".htm"):
+            low = t.lower()
+            if "<html" in low[:2000] and "</html>" not in low[-4000:]:
+                why = "it opens <html> and never closes it"
+        else:
+            words = last.split()
+            table_or_code = last.lstrip().startswith(("|", "```", "    ", "\t"))
+            if table_or_code:
+                pass                       # a table row or code ends how it likes; truncated cells aren't a cut-off file
+            elif last.count("[") > last.count("]") or last.count("(") > last.count(")"):
+                why = f"its last line opens a link or bracket and never closes it: \"{last[-80:]}\""
+            elif (len(words) >= 6 and last[-1] not in END_OK and not last.lstrip().startswith(("#", "|", "-", "*", ">", "```"))
+                  and not re.search(r"(?:https?://|www\.|@|[/\\])\S*$", last)            # ends on a link, an address or a path
+                  and not re.match(r"\s*\d+[.)]\s", last)):
+                why = f"its last line stops mid-sentence: \"…{last[-80:]}\""
+        if why:
+            out.append(_c2(f, p, "document that stops partway",
+                           f"{p.name} looks cut off: {why}. A reader gets a truncated document, and the steps that wrote it may have crashed.",
+                           f"No written rule. Reality: {why}.", 35, status=QUESTION,
+                           verify=f"Open {f.rel(p)} and read the end.",
+                           assumption="A finished document ends on a full sentence, a closed link and a closing tag."))
+    return out
+
+
+STALE_GAP_S = 6 * 3600       # an output this much older than the rest of its batch looks left over
+
+
+def _stale_in_batch(f: Folder) -> list[Finding]:
+    """An output written much earlier than the rest of its batch (same folder, same kind of file):
+    likely left over from an earlier run that this run no longer makes."""
+    groups: dict[tuple[str, str], list[Path]] = {}
+    for p in f.files:
+        e = f.ext(p)
+        if f.in_scope(p) and f.in_output_dir(p) and e in DATA | DOCS:
+            groups.setdefault((str(p.parent), e), []).append(p)
+    out = []
+    for (_, e), ps in groups.items():
+        if len(ps) < 4:
+            continue
+        times = sorted(f.mtime(x) for x in ps)
+        newest_run = times[len(times) // 2]                  # the median: when most of this batch was written
+        old = [x for x in ps if f.mtime(x) < newest_run - STALE_GAP_S]
+        if not old or len(old) > max(1, len(ps) // 5):     # many old files is an incremental build, not a leftover
+            continue
+        for x in sorted(old, key=f.mtime)[:3]:
+            hrs = (newest_run - f.mtime(x)) / 3600
+            age = f"{hrs / 24:.0f} days" if hrs >= 48 else f"{hrs:.0f} hours"
+            out.append(_c2(f, x, "file older than the rest of its batch",
+                           f"{x.name} was written {age} before the other {len(ps) - 1} {e} files next to it. "
+                           "It may be left over from an earlier run that this run no longer makes, and it would still be sent or published.",
+                           "No written rule. Reality: the rest of the batch was written together; this one wasn't.", 30,
+                           status=QUESTION,
+                           assumption=f"Files in {Path(f.rel(x)).parent} are rewritten together on every run."))
     return out
 
 
@@ -1021,6 +1100,77 @@ def same_doc_family(a: Path, b: Path) -> bool:
     return na == nb and na != ""
 
 
+TOTAL_COL = re.compile(r"(?:total|sum|grand_total|amount_total|total_amount|revenue|value)(?:_\w+)?", re.I)
+COUNT_COL = re.compile(r"(?:n|count|rows|records|orders|leads|items|lines|messages|sends|\w+_count|num_\w+|n_\w+)", re.I)
+
+
+def _num(v: str) -> float | None:
+    try:
+        x = float(str(v).strip().replace(",", ""))
+    except ValueError:
+        return None
+    return None if x != x else x          # NaN is not a number to add up
+
+
+def _csv_rows(f: Folder, p: Path) -> list[list[str]] | None:
+    try:
+        if f.size(p) > TABLE_MAX:
+            return None
+    except OSError:
+        return None
+    t = f.text(p)
+    if not t:
+        return None
+    try:
+        rows = list(csv.reader(io.StringIO(t), delimiter="\t" if f.ext(p) == ".tsv" else _sniff(t)))
+    except csv.Error:
+        return None
+    return [r for r in rows if any(c.strip() for c in r)]
+
+
+def _totals_that_dont_add_up(f: Folder) -> list[Finding]:
+    """A summary row that says 'N rows, total T' when the table with N rows adds up to something else."""
+    tables = {p: r for p in f.files if f.ext(p) in (".csv", ".tsv") for r in [_csv_rows(f, p)] if r and len(r) >= 2}
+    out = []
+    for p, rows in tables.items():
+        if not (f.in_scope(p) and f.in_output_dir(p)) or len(rows) > 6:
+            continue
+        head = [h.strip().lower() for h in rows[0]]
+        tc = [i for i, h in enumerate(head) if TOTAL_COL.fullmatch(h)]
+        cc = [i for i, h in enumerate(head) if COUNT_COL.fullmatch(h)]
+        if not tc or not cc:
+            continue
+        for row in rows[1:]:
+            n = _num(row[cc[0]]) if cc[0] < len(row) else None
+            total = _num(row[tc[0]]) if tc[0] < len(row) else None
+            if n is None or total is None or n != int(n) or n < 3:
+                continue
+            sources = [(q, r) for q, r in tables.items() if q != p and len(r) - 1 == int(n)]
+            if not sources:
+                continue
+            sums = []
+            for q, r in sources:
+                for j in range(len(r[0])):
+                    vals = [_num(x[j]) for x in r[1:] if j < len(x)]
+                    nums = [v for v in vals if v is not None]
+                    if len(nums) >= 0.8 * len(vals) and len(nums) >= 2:
+                        sums.append((q, r[0][j].strip(), sum(nums)))
+            if not sums or any(abs(sm - total) <= max(0.011, abs(total) * 0.001) for _, _, sm in sums):
+                continue
+            q, col, sm = min(sums, key=lambda x: abs(x[2] - total))
+            out.append(Finding("C5", QUESTION, "total that doesn't add up",
+                wrong=f"{p.name} says {int(n)} {head[cc[0]]} with {head[tc[0]]} {total:g}, but {q.name} has {int(n)} rows "
+                      f"and its closest column, '{col}', adds up to {sm:.2f}. One of them is wrong, or they're from different runs.",
+                how=f"No written rule. Reality: {head[tc[0]]} {total:g} in {f.rel(p)}; sum of '{col}' in {f.rel(q)} is {sm:.2f}.",
+                connects=f"{f.rel(q)} → {f.rel(p)} (same number of rows).",
+                verify=f"Add up the '{col}' column in {f.rel(q)} and compare it with {f.rel(p)}.", severity=45,
+                files=[f.rel(p), f.rel(q)],
+                investigate="Find the step that writes the total, and whether it read this table or an older copy.",
+                assumption=f"The {head[tc[0]]} in {p.name} is the sum of a column in the table with the same number of rows."))
+            break
+    return out
+
+
 def _repeated_ids(f: Folder) -> list[Finding]:
     """The same id twice in an output table: a duplicate send, a row written twice by a retry."""
     out = []
@@ -1115,7 +1265,7 @@ def explained_ids(f: Folder) -> dict[str, str]:
 def c5_dropped_rows(f: Folder, T) -> list[Finding]:
     tables = [t for t in load_tables(f) if not all(re.fullmatch(r"\(?\d{1,5}[.)]?", x) for x in t.ids)]   # row numbers aren't identities
     if len(tables) < 2:
-        return _repeated_ids(f) or [Finding("C5", EMPTY, "dropped rows",
+        return (_repeated_ids(f) + _totals_that_dont_add_up(f)) or [Finding("C5", EMPTY, "dropped rows",
                         wrong="Not measured: fewer than two tables here share an id column, so there's no hand-off to compare.")]
     out, pairs = [], 0
     why = explained_ids(f)
@@ -1179,7 +1329,7 @@ def c5_dropped_rows(f: Folder, T) -> list[Finding]:
         k = x.files[1]
         if k not in best or x.severity < best[k].severity:
             best[k] = x
-    out = list(best.values()) + rest + _repeated_ids(f)
+    out = list(best.values()) + rest + _repeated_ids(f) + _totals_that_dont_add_up(f)
     if not out:
         if pairs == 0:
             return [Finding("C5", EMPTY, "dropped rows",

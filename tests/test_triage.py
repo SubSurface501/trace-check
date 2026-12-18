@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -300,6 +301,54 @@ class ReviewMediumTests(unittest.TestCase):
             triage.TABLE_MAX = old
         nm = by(d, "C2", "empty")
         self.assertTrue(any("big.json" in f["wrong"] and "wasn't checked" in f["wrong"] for f in nm), json.dumps(by(d, "C2")))
+
+
+class NewCheckTests(unittest.TestCase):
+    """Stale leftovers, cut-off documents and totals that don't add up: one test each, with a decoy."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="trace_new_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def w(self, rel, text, days_old=0):
+        p = self.dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        if days_old:
+            t = p.stat().st_mtime - days_old * 86400
+            os.utime(p, (t, t))
+
+    def test_one_file_much_older_than_its_batch_is_a_question(self):
+        for i in range(1, 7):
+            self.w(f"output/emails/m{i}.md", f"Hi {i},\n\nThanks.\n")
+        self.w("output/emails/m9.md", "Hi 9,\n\nThanks.\n", days_old=7)
+        f = [x for x in by(run(self.dir, "--no-audio"), "C2", "question") if "older" in x["title"]]
+        self.assertEqual([x["files"][0] for x in f], ["output/emails/m9.md"])
+
+    def test_an_incremental_build_is_not_a_leftover(self):
+        for i in range(1, 7):
+            self.w(f"output/daily/d{i}.csv", "orders,total\n1,2\n", days_old=(7 - i) if i <= 3 else 0)
+        self.assertFalse([x for x in by(run(self.dir, "--no-audio"), "C2") if "older" in x["title"]])
+
+    def test_document_that_stops_mid_sentence_or_mid_link(self):
+        self.w("output/a.md", "# Report\n\nThe second trial failed because the sensor was not\n")
+        self.w("output/b.md", "# Report\n\n![Pass rate](../figures/fi\n")
+        self.w("output/c.html", "<html><body><p>Results</p>\n")
+        self.w("output/ok1.md", "# Report\n\n- a bullet with no full stop\nAll the data is at https://example.org/data\n")
+        self.w("output/ok2.md", "| a | b |\n|---|---|\n| 1 | Show what is live (d |\n")
+        f = {x["files"][0] for x in by(run(self.dir, "--no-audio"), "C2", "question") if "stops partway" in x["title"]}
+        self.assertEqual(f, {"output/a.md", "output/b.md", "output/c.html"})
+
+    def test_total_that_does_not_add_up(self):
+        self.w("clean/orders.csv", "order_id,amount\n" + "".join(f"O{i},{i}.50\n" for i in range(1, 6)))
+        self.w("output/totals.csv", "orders,total\n5,17.50\n")
+        self.assertFalse([x for x in by(run(self.dir, "--no-audio"), "C5") if "add up" in x["title"]])
+        self.w("output/totals.csv", "orders,total\n5,99.00\n")
+        f = [x for x in by(run(self.dir, "--no-audio"), "C5", "question") if "add up" in x["title"]]
+        self.assertEqual(len(f), 1, json.dumps(f))
+        self.assertIn("17.50", f[0]["how"])
 
 
 class MessyMachineTests(unittest.TestCase):
