@@ -117,3 +117,57 @@ def make_leads(d: Path, faults: bool = True) -> Path:
     summary = "email,status\n" if faults else "email,status\n" + "\n".join(f"{e},sent" for e, _ in keep[:5]) + "\n"
     (d / "output" / "summary.csv").write_text(summary, encoding="utf-8")
     return d
+
+
+def make_sends(d: Path, faults: bool = True) -> Path:
+    """C8 fixture: a status table marked 'posted', and the posting log that records the step.
+
+    Faults: B03 marked posted with no log line; B05 logged as failed but marked posted;
+    B07 logged as posted but still 'scheduled' (would post twice). A summary repeats the B03 claim.
+    """
+    root = d / "posts"
+    for sub in ("plan", "publish", "summary"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    rows, log = [], []
+    for n in range(1, 9):
+        pid = f"B{n:02d}"
+        st = "posted" if n <= 6 else "scheduled"
+        rows.append(f"{pid},2027-02-0{n},title {n},{st}")
+        if n <= 6:
+            log.append({"post_id": pid, "result": "ok", "posted_at": f"2027-02-0{n}T10:00"})
+    if faults:
+        log = [x for x in log if x["post_id"] != "B03"]
+        for x in log:
+            if x["post_id"] == "B05":
+                x["result"] = "rejected"
+        log.append({"post_id": "B07", "result": "ok", "posted_at": "2027-02-07T10:00"})
+    (root / "plan" / "schedule.csv").write_text("post_id,date,title,status\n" + "\n".join(rows) + "\n", encoding="utf-8")
+    (root / "publish" / "post_history.jsonl").write_text("".join(json.dumps(x) + "\n" for x in log), encoding="utf-8")
+    (root / "summary" / "week.md").write_text(
+        "# Week\nPosted this week: B01, B02, B03, B04, B05, B06.\n" if faults else "# Week\nPosted this week: 6.\n", encoding="utf-8")
+    return root
+
+
+def make_status_no_log(d: Path) -> Path:
+    """C8 control: items marked sent, but no log of the send anywhere: not measured, never a defect."""
+    root = d / "nolog"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "contacts.csv").write_text("id,email,status\n" + "".join(
+        f"{i},a{i}@example.test,{'sent' if i < 4 else 'queued'}\n" for i in range(1, 7)), encoding="utf-8")
+    return root
+
+
+def make_episode_plan(d: Path) -> Path:
+    """C1 status rows: a file named on an 'idea' row isn't expected yet; one on a 'recorded' row is."""
+    root = d / "episodes"
+    (root / "audio").mkdir(parents=True, exist_ok=True)
+    (root / "audio" / "ep01.mp3.txt").write_text("stand-in\n", encoding="utf-8")
+    (root / "audio" / "ep02.mp3.txt").write_text("stand-in\n", encoding="utf-8")
+    (root / "plan.csv").write_text(
+        "episode,status,file\n"
+        "1,published,audio/ep01.mp3.txt\n"
+        "2,recorded,audio/ep02.mp3.txt\n"
+        "3,recorded,audio/ep03.mp3.txt\n"
+        "4,idea,audio/ep04.mp3.txt\n"
+        "5,backlog,audio/ep05.mp3.txt\n", encoding="utf-8")
+    return root

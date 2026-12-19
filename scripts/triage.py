@@ -10,6 +10,8 @@ silent integration faults that only show when outputs meet:
   C4  steps that never finished (crashed logs, start with no end, fallbacks)
   C5  rows dropped between two tables that share an id column
   C6  placeholders or unfilled template tokens left in outputs
+  C7  n8n workflows: wiring to nodes that aren't there, fields prepared and never saved
+  C8  claimed vs recorded: marked sent or published with no record, or recorded but not marked
 
 Every check reports one of five statuses: pass, defect, empty (nothing to
 measure), could_not_run (a tool or file was missing, so no verdict), question
@@ -41,7 +43,7 @@ import wave
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-VERSION = "0.1.4"
+VERSION = "0.1.6"
 PASS, DEFECT, EMPTY, CNR, QUESTION = "pass", "defect", "empty", "could_not_run", "question"
 LABEL = {PASS: "PASS", DEFECT: "DEFECT", EMPTY: "NOT MEASURED", CNR: "COULD NOT RUN", QUESTION: "QUESTION"}
 
@@ -136,6 +138,7 @@ class Folder:
         self.skipped_dirs = 0                  # folders not walked (SKIP_DIRS and hidden ones)
         self.refs: dict[Path, list[tuple[int, str]]] = {}      # file -> [(line, ref)]
         self.referrers: dict[str, list[tuple[Path, int]]] = {}  # basename -> [(file, line)]
+        self.n8n: dict[Path, list[dict]] = {}                   # n8n workflow file -> its workflows
         self._walk()
 
     def _walk(self):
@@ -312,6 +315,482 @@ def extract_refs(text: str) -> list[tuple[int, str]]:
     return out
 
 
+# ---------------------------------------------------------------- n8n workflows
+
+N8N_CODE_KEYS = {"jscode", "pythoncode", "functioncode", "code", "functionitemcode"}
+N8N_PASS_THROUGH = ("code", "function", "functionitem", "set", "if", "filter", "switch", "merge", "noop",
+                    "splitinbatches", "itemlists", "sort", "limit", "removeduplicates", "renamekeys", "datetime")
+N8N_SKIP = ("stickynote",)
+JSON_FIELD = re.compile(r"""(?:\$json|\.json)(?:\.([A-Za-z_]\w*)|\[\s*['"]([^'"]+)['"]\s*\])""")
+N8N_EXPR = re.compile(r"\{\{.*?\}\}", re.S)
+N8N_NOT_FIELDS = {"json", "binary", "pairedItem", "case", "default", "error", "item", "items"}
+
+
+def _is_n8n_node(n) -> bool:
+    t = n.get("type") if isinstance(n, dict) else None
+    return isinstance(t, str) and ("n8n-nodes-" in t or t.startswith("@n8n/"))
+
+
+def _n8n_short(n: dict) -> str:
+    return n.get("type", "").rsplit(".", 1)[-1].lower()
+
+
+def n8n_workflows_in(text: str) -> list[dict]:
+    """n8n workflows in a JSON file: a workflow export, a list of them, or a template wrapper around one."""
+    if '"nodes"' not in text or '"connections"' not in text:
+        return []
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    out = []
+
+    def walk(x, depth):
+        if depth > 4:
+            return
+        if isinstance(x, list):
+            for y in x[:200]:
+                walk(y, depth + 1)
+        elif isinstance(x, dict):
+            nodes = x.get("nodes")
+            if isinstance(nodes, list) and isinstance(x.get("connections"), dict) and nodes and all(_is_n8n_node(n) for n in nodes):
+                out.append(x)
+                return
+            for v in x.values():
+                if isinstance(v, (dict, list)):
+                    walk(v, depth + 1)
+    walk(data, 0)
+    return out
+
+
+def _line_of(text: str, needle: str, start: int = 1) -> int:
+    for i, line in enumerate(text.splitlines(), 1):
+        if i >= start and needle in line:
+            return i
+    return 1
+
+
+def n8n_refs(text: str, wfs: list[dict]) -> list[tuple[int, str]]:
+    """File names in node parameters, leaving out code fields and n8n expressions."""
+    strings: list[str] = []
+
+    def walk(x, key=""):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if str(k).lower() in N8N_CODE_KEYS:
+                    continue
+                walk(v, str(k))
+        elif isinstance(x, list):
+            for v in x:
+                walk(v, key)
+        elif isinstance(x, str) and not x.lstrip().startswith("="):
+            strings.append(N8N_EXPR.sub(" ", x))    # {{ ... }} is an expression, not a file name
+    for wf in wfs:
+        for n in wf["nodes"]:
+            if _n8n_short(n) not in N8N_SKIP:
+                walk(n.get("parameters", {}))
+    out, seen = [], set()
+    for st in strings:
+        for _, r in extract_refs(st):
+            if r not in seen:
+                seen.add(r)
+                out.append((_line_of(text, r), r))
+    return out
+
+
+def _n8n_mapping(n: dict) -> dict | None:
+    cols = (n.get("parameters") or {}).get("columns")
+    if isinstance(cols, dict) and isinstance(cols.get("value"), dict):
+        return cols
+    return None
+
+
+JSON_PATH = re.compile(r"(?:\$json|\.json)((?:\.[A-Za-z_]\w*)+)")
+
+
+def _json_fields(x) -> set[str]:
+    """Every field name an expression reads, nested ones included ($json.metrics.clicks reads metrics and clicks)."""
+    t = json.dumps(x)
+    out = set()
+    for m in JSON_FIELD.finditer(t):
+        out.add(m.group(1) or m.group(2))
+    for m in JSON_PATH.finditer(t):
+        out |= set(m.group(1).strip(".").split("."))
+    return out
+
+
+def _made_fields(n: dict) -> set[str]:
+    """Fields a Code or Set node writes by name."""
+    p = n.get("parameters") or {}
+    kind = _n8n_short(n)
+    out = set()
+    if kind == "set":
+        for a in ((p.get("assignments") or {}).get("assignments") or []):
+            if isinstance(a, dict) and a.get("name"):
+                out.add(str(a["name"]))
+        for group in (p.get("values") or {}).values() if isinstance(p.get("values"), dict) else []:
+            for a in group if isinstance(group, list) else []:
+                if isinstance(a, dict) and a.get("name"):
+                    out.add(str(a["name"]))
+    elif kind in ("code", "function", "functionitem"):
+        code = next((str(v) for k, v in p.items() if k.lower() in N8N_CODE_KEYS and isinstance(v, str)), "")
+        for m in re.finditer(r"^\s*([A-Za-z_]\w*)\s*:(?!:)", code, re.M):
+            out.add(m.group(1))
+        for m in re.finditer(r"\.json\.([A-Za-z_]\w*)\s*=(?!=)", code):
+            out.add(m.group(1))
+        for m in re.finditer(r"""\.json\[\s*['"]([^'"]+)['"]\s*\]\s*=(?!=)""", code):
+            out.add(m.group(1))
+    return out - N8N_NOT_FIELDS
+
+
+def c7_n8n(f: Folder) -> list[Finding]:
+    """n8n workflows: wiring that names nodes that aren't there, and fields that are prepared and never saved."""
+    out: list[Finding] = []
+    n_nodes = 0
+    for src, wfs in f.n8n.items():
+        if not f.in_scope(src):
+            continue
+        text = f.text(src) or ""
+        rel = f.rel(src)
+        for wf in wfs:
+            wname = wf.get("name") or rel
+            nodes = [n for n in wf["nodes"] if _n8n_short(n) not in N8N_SKIP]
+            n_nodes += len(nodes)
+            by_name = {n.get("name"): n for n in nodes}
+            conns = wf.get("connections") or {}
+            edges = []                                   # (from, to)
+            ghosts = []                                  # names wired that aren't nodes
+            for a, outs in conns.items():
+                if a not in by_name:
+                    ghosts.append(a)
+                for branch in (outs or {}).values():
+                    for lane in branch or []:
+                        for c in lane or []:
+                            b = c.get("node") if isinstance(c, dict) else None
+                            if b is None:
+                                continue
+                            if b not in by_name:
+                                ghosts.append(b)
+                            edges.append((a, b))
+            if ghosts:
+                live = [n for n in nodes if not n.get("disabled")]
+                has_out = {a for a, b in edges if a in by_name and b in by_name}
+                has_in = {b for a, b in edges if a in by_name and b in by_name}
+                cut = [n["name"] for n in live if "trigger" in _n8n_short(n) and n["name"] not in has_out]
+                orphan = [n["name"] for n in live if "trigger" not in _n8n_short(n) and n["name"] not in has_in
+                          and _n8n_short(n) != "start"]
+                g = sorted(set(ghosts))
+                out.append(Finding("C7", DEFECT, "workflow wired to a node that isn't there",
+                    wrong=(f"In {wname}, the connections name {', '.join(repr(x) for x in g[:3])}, but no node has that name"
+                           + (f", so {', '.join(repr(x) for x in cut[:2])} starts nothing" if cut else "")
+                           + (f" and {', '.join(repr(x) for x in orphan[:2])} never receives anything" if orphan else "")
+                           + ". Usually a node was renamed or replaced after the wires were drawn."),
+                    how=(f"Rule: every connection in an n8n workflow names a node in the same workflow. "
+                         f"Reality: {len(g)} name{'s' if len(g) != 1 else ''} in connections match{'' if len(g) != 1 else 'es'} no node; "
+                         f"the nodes are {', '.join(repr(x) for x in list(by_name)[:6])}."),
+                    connects=f"{rel} → connections → {g[0]!r}.",
+                    verify=f"Open {rel} at line {_line_of(text, json.dumps(g[0]) + ':')} (or import it into n8n and look for nodes with no wire).",
+                    severity=75, files=[rel],
+                    investigate="Import the workflow and check whether the trigger reaches the next step; find which node was renamed.",
+                    assumption=f"The workflow {wname} is meant to run from its trigger to its last step in one go."))
+            # fields prepared upstream of a node that saves rows, and never saved
+            back: dict[str, list[str]] = {}
+            for a, b in edges:
+                back.setdefault(b, []).append(a)
+            for sink in nodes:
+                cols = _n8n_mapping(sink)
+                if not cols:
+                    continue
+                sname = sink.get("name")
+                used = _json_fields(cols.get("value"))
+                prepared: dict[str, str] = {}
+                stack, seen = list(back.get(sname, [])), set()
+                while stack:
+                    nm = stack.pop()
+                    if nm in seen or nm not in by_name:
+                        continue
+                    seen.add(nm)
+                    up = by_name[nm]
+                    if _n8n_short(up) not in N8N_PASS_THROUGH:
+                        continue                         # an API or HTTP node replaces the items: stop here
+                    for fld in _made_fields(up):
+                        prepared.setdefault(fld, nm)
+                    stack += back.get(nm, [])
+                if cols.get("mappingMode") not in (None, "defineBelow"):
+                    prepared = {}                        # auto-map writes every incoming field
+                read_elsewhere = set()                   # a field another node reads (an email, an IF, a branch) is in use
+                for nm2, n2 in by_name.items():
+                    if nm2 != sname and nm2 not in prepared.values():
+                        read_elsewhere |= _json_fields(n2.get("parameters"))
+                dropped = sorted(k for k in prepared if k not in used and k not in read_elsewhere)
+                if dropped:
+                    makers = sorted({prepared[k] for k in dropped})
+                    out.append(Finding("C7", QUESTION, "field prepared, then never saved",
+                        wrong=(f"{', '.join(repr(k) for k in dropped[:4])} {'is' if len(dropped) == 1 else 'are'} set or cleaned in "
+                               f"{', '.join(repr(m) for m in makers[:2])}, but {sname!r} doesn't write "
+                               f"{'it' if len(dropped) == 1 else 'them'} anywhere. If you expect "
+                               f"{'it' if len(dropped) == 1 else 'them'} in the saved rows, every run loses {'it' if len(dropped) == 1 else 'them'} without an error."),
+                        how=(f"No written rule says {'it' if len(dropped) == 1 else 'they'} must be saved. Reality: {sname!r} maps "
+                             f"{', '.join(sorted(cols['value'])[:6]) or 'no fields'}; the dropped field{'s' if len(dropped) != 1 else ''} appear{'s' if len(dropped) == 1 else ''} only upstream."),
+                        connects=f"{' → '.join(makers[:1])} → {sname} (in {rel}).",
+                        verify=f"Open {rel} at line {_line_of(text, json.dumps(sname))} and compare its column mapping with {makers[0]!r}.",
+                        severity=45, files=[rel],
+                        investigate="Ask whether these fields should reach the saved rows, or were prepared for a step that was removed.",
+                        assumption=f"Fields that {makers[0]} prepares are meant to be saved by {sname}."))
+                op = str((sink.get("parameters") or {}).get("operation") or "").lower()
+                if cols.get("mappingMode") == "defineBelow" and op in ("append", "create", "appendorupdate", "insert", "upsert"):
+                    schema = [c for c in (cols.get("schema") or []) if isinstance(c, dict) and not c.get("removed")]
+                    blank = [c.get("id") for c in schema if c.get("id") and c.get("id") not in cols["value"]]
+                    if blank:
+                        out.append(Finding("C7", QUESTION, "column the workflow never fills",
+                            wrong=(f"{sname!r} knows the column{'s' if len(blank) != 1 else ''} {', '.join(repr(b) for b in blank[:4])} "
+                                   f"but maps nothing to {'it' if len(blank) == 1 else 'them'}, so every row it writes leaves "
+                                   f"{'it' if len(blank) == 1 else 'them'} blank."),
+                            how=(f"No written rule says {'it' if len(blank) == 1 else 'they'} must be filled. Reality: the column list has "
+                                 f"{len(schema)} columns; the mapping fills {len(cols['value'])}."),
+                            connects=f"{sname} → its target table (in {rel}).",
+                            verify=f"Open {rel} at line {_line_of(text, json.dumps(blank[0]))}.",
+                            severity=40, files=[rel],
+                            investigate="Ask whether the blank columns are meant to be filled later or by hand.",
+                            assumption=f"Every column {sname} knows about should get a value."))
+                p = sink.get("parameters") or {}
+                starts = {_n8n_short(n) for n in nodes if "trigger" in _n8n_short(n) or _n8n_short(n) in ("start", "cron", "interval")}
+                rerun = bool(starts) and starts <= {"manualtrigger", "scheduletrigger", "start", "cron", "interval"}
+                if rerun and p.get("operation") == "append" and not cols.get("matchingColumns"):
+                    out.append(Finding("C7", QUESTION, "re-runs add the same rows again",
+                        wrong=(f"{sname!r} appends with no column to match on, and the workflow is started by hand or on a timer, "
+                               "so running it twice on the same source writes every row twice, with no error."),
+                        how="No written rule says a run happens only once per input. Reality: operation is append and matchingColumns is empty.",
+                        connects=f"{sname} → its target table (in {rel}).",
+                        verify=f"Open {rel} at line {_line_of(text, chr(34) + 'append' + chr(34))}.",
+                        severity=20, files=[rel],
+                        investigate="Ask how often it runs on the same input, and whether duplicates are cleaned elsewhere.",
+                        assumption=f"Each input should appear once in what {sname} writes."))
+    if not f.n8n:
+        return []
+    if not out:
+        return [Finding("C7", PASS, f"n8n wiring and hand-offs ({n_nodes} nodes checked)")]
+    return out
+
+
+# ---------------------------------------------------------------- C8 claimed vs recorded
+
+DONE_WORDS = {"sent", "published", "posted", "delivered", "emailed", "uploaded", "shipped", "notified",
+              "live", "texted", "messaged", "submitted", "paid", "invoiced", "mailed"}
+FAIL_WORDS = {"bounced", "bounce", "failed", "failure", "rejected", "spam", "undelivered", "undeliverable",
+              "blocked", "dropped", "error", "deferred", "insufficient_funds", "no_credit", "complaint"}
+STATUS_COLS = {"status", "state", "stage", "result", "outcome", "event", "delivery", "delivery_status"}
+RECORD_NAME = re.compile(r"(^|[^a-z])(log|logs|sent|sends|publish\w*|post(ed|s)?|deliver\w*|history|receipts?|"
+                         r"bounces?|events?|webhooks?|outbox_log|ledger|audit)([^a-z]|$)", re.I)
+RECORD_COL = re.compile(r"^(sent|posted|published|delivered|uploaded)(_?(at|on|time|date))?$|timestamp|message_?id|"
+                        r"post_?url|^url$|receipt", re.I)
+
+
+def _id_col(headers: list[str]) -> int | None:
+    norm = [h.strip().lower() for h in headers]
+    for i, h in enumerate(norm):
+        if h in KEY_NAMES or h.endswith("_id") or h.endswith(" id"):
+            return i
+    return None
+
+
+def _status_col(headers: list[str]) -> int | None:
+    for i, h in enumerate(headers):
+        h = h.strip().lower()
+        if h in STATUS_COLS or h.endswith("_status"):
+            return i
+    return None
+
+
+def _all_tables(f: Folder) -> list[tuple[Path, str, list[str], list[tuple[int, list[str]]]]]:
+    """Every small table, header + (line, row). Unlike load_tables, one row is enough: a log can be short."""
+    out = []
+    for p in f.files:
+        e = f.ext(p)
+        if e not in (".csv", ".tsv", ".jsonl", ".json", ".md"):
+            continue
+        try:
+            if f.size(p) > TABLE_MAX or f.size(p) == 0:
+                continue
+        except OSError:
+            continue
+        t = f.text(p)
+        if not t:
+            continue
+        try:
+            if e in (".csv", ".tsv"):
+                rows = list(csv.reader(io.StringIO(t), delimiter="\t" if e == ".tsv" else _sniff(t)))
+                if len(rows) >= 2:
+                    out.append((p, f.rel(p), rows[0], [(i + 2, r) for i, r in enumerate(rows[1:]) if any(c.strip() for c in r)]))
+            elif e == ".md":
+                for n, (head, rows) in enumerate(md_tables(t)):
+                    if rows:
+                        out.append((p, f"{f.rel(p)} (table {n + 1})", head, rows))
+            else:
+                objs = []
+                if e == ".jsonl":
+                    for i, line in enumerate(t.splitlines(), 1):
+                        try:
+                            o = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(o, dict):
+                            objs.append((i, o))
+                else:
+                    o = json.loads(t)
+                    if isinstance(o, list):
+                        objs = [(0, x) for x in o if isinstance(x, dict)]
+                if objs:
+                    keys = list(dict.fromkeys(k for _, x in objs for k in x.keys()))
+                    out.append((p, f.rel(p), keys, [(i, [str(x.get(k, "")) for k in keys]) for i, x in objs]))
+        except (csv.Error, json.JSONDecodeError, UnicodeError, IndexError, RecursionError):
+            continue
+        if len(out) > 600:
+            break
+    return out
+
+
+def _word(v: str) -> str:
+    return re.sub(r"[^a-z_]", "", v.strip().lower().replace(" ", "_"))
+
+
+def _c8_tables(f: Folder):
+    """Status tables (rows marked sent, published...) and record tables (logs of that step). Cached on the folder."""
+    if getattr(f, "_c8", None) is not None:
+        return f._c8
+    status_t, record_t = [], []
+    for p, label, head, rows in _all_tables(f):
+        k = _id_col(head)
+        if k is None:
+            continue
+        s = _status_col(head)
+        ids = {r[k].strip() for _, r in rows if k < len(r) and r[k].strip()}
+        if not ids:
+            continue
+        name_rec = bool(RECORD_NAME.search(p.stem) or RECORD_NAME.search(p.parent.name))
+        col_rec = any(RECORD_COL.search(h.strip()) for h in head)
+        if s is not None and len(rows) >= 2 and not name_rec:
+            done = {r[k].strip(): (ln, _word(r[s])) for ln, r in rows
+                    if k < len(r) and s < len(r) and _word(r[s]) in DONE_WORDS}
+            stat = {r[k].strip(): (ln, _word(r[s])) for ln, r in rows if k < len(r) and s < len(r)}
+            if done and len({w for _, w in stat.values()}) >= 2:      # a workflow status with more than one stage
+                status_t.append((p, label, head[k].strip(), done, stat))
+                continue
+        if name_rec or col_rec:
+            last: dict[str, str] = {}
+            for _, r in rows:
+                if k < len(r) and r[k].strip():
+                    last[r[k].strip()] = _word(r[s]) if s is not None and s < len(r) else ""
+            record_t.append((p, label, last))
+    f._c8 = (status_t, record_t)
+    return f._c8
+
+
+def _c8_pair_paths(f: Folder) -> set:
+    """(status file, record file) pairs that C8 owns; C5 leaves them alone, since a log holds only what was done."""
+    status_t, record_t = _c8_tables(f)
+    out = set()
+    for sp, _, _, done, _ in status_t:
+        for rp, _, last in record_t:
+            if rp != sp and any(i in last for i in done):
+                out.add((sp, rp))
+    return out
+
+
+def c8_claimed_vs_recorded(f: Folder) -> list[Finding]:
+    """A status says an item was sent, published or delivered; the folder's own record of that step disagrees.
+
+    Three ways (silent-failure map CAND-06 'sent but not marked' and CAND-10 'delivered on paper, never received'):
+      claimed, no record   a row is marked done, but the log that records the step has no line for its id
+      recorded, not marked the log has the id, but its row isn't marked done, so the next pass may do it again
+      recorded as failed   the log says it bounced, failed or was rejected, but the row says done
+    A record file is only used when it shares at least one id with the done rows, so it records the same step.
+    """
+    status_t, record_t = _c8_tables(f)
+    if not status_t:
+        return [Finding("C8", EMPTY, "claimed vs recorded",
+                        wrong="Not measured: no table here marks items as sent, published or delivered.")]
+    if not record_t:
+        return [Finding("C8", EMPTY, "claimed vs recorded",
+                        wrong="Not measured: items are marked sent or published, but no log of that step is in the folder "
+                            "(a send log, a posting log, delivery or bounce reports).")]
+    out, pairs = [], 0
+    texts = [p for p in f.files if f.ext(p) in (".md", ".txt") and f.in_scope(p)]
+    for sp, slabel, key, done, stat in status_t:
+        best = None
+        for rp, rlabel, last in record_t:
+            if rp == sp:
+                continue
+            ok = [i for i in done if i in last and last[i] not in FAIL_WORDS]
+            if ok and (best is None or len(ok) > best[3]):
+                best = (rp, rlabel, last, len(ok))
+        if best is None:
+            continue
+        rp, rlabel, last, _ = best
+        if not (f.in_scope(sp) or f.in_scope(rp)):
+            continue
+        pairs += 1
+        rname = rlabel.split(" (")[0]
+        sname = slabel.split(" (")[0]
+        word = max({w for _, w in done.values()}, key=lambda w: sum(1 for _, x in done.values() if x == w))
+        missing = [i for i in done if i not in last]
+        failed = [i for i in done if i in last and last[i] in FAIL_WORDS]
+        unmarked = [i for i in last if i in stat and stat[i][1] not in DONE_WORDS and last[i] not in FAIL_WORDS]
+        if missing:
+            ex = ", ".join(missing[:6]) + (f" and {len(missing) - 6} more" if len(missing) > 6 else "")
+            said = []
+            for tp in texts:
+                if tp in (sp, rp):
+                    continue
+                t = f.text(tp) or ""
+                for ln, line in enumerate(t.splitlines(), 1):
+                    low = line.lower()
+                    if any(w in low for w in DONE_WORDS) and any(re.search(rf"(?<![\w-]){re.escape(i)}(?![\w-])", line) for i in missing):
+                        said.append(f"{f.rel(tp)} line {ln}")
+                        break
+            also = f" {'; '.join(said[:3])} also report{'s' if len(said) == 1 else ''} {'it' if len(missing) == 1 else 'them'} as done." if said else ""
+            out.append(Finding("C8", DEFECT,
+                f"{len(missing)} item{'s' if len(missing) != 1 else ''} marked {word} with no record of it",
+                wrong=f"{sname} says {ex} {'was' if len(missing) == 1 else 'were'} {word}, but {rname}, the log of that step, has no line for "
+                      f"{'it' if len(missing) == 1 else 'them'}. Everything downstream, reports included, counts {'it' if len(missing) == 1 else 'them'} as done.{also}",
+                how=f"Rule: an item marked '{word}' has a line in the log that records it ({rname} holds {len(done) - len(missing)} of the "
+                    f"{len(done)} marked {word}). Reality: no line for {ex}.",
+                connects=f"{sname} (status column) ↔ {rname} (shares the '{key}' column).",
+                verify=f"Open {sname} at line {done[missing[0]][0]} ({key} {missing[0]}, '{word}'), then search {rname} for {missing[0]}.",
+                severity=75 + min(len(missing), 15), files=[sname, rname] + [s.split(' line ')[0] for s in said[:2]],
+                investigate=f"Find what sets '{word}' and what writes {rname}: did the step skip, fail after the status changed, or log elsewhere?",
+                assumption=f"Every item marked '{word}' in {sname} should have a line in {rname}."))
+        if failed:
+            ex = ", ".join(f"{i} ({last[i]})" for i in failed[:6]) + (f" and {len(failed) - 6} more" if len(failed) > 6 else "")
+            out.append(Finding("C8", DEFECT,
+                f"{len(failed)} item{'s' if len(failed) != 1 else ''} marked {word} that the record says failed",
+                wrong=f"{sname} marks {len(failed)} item{'s' if len(failed) != 1 else ''} {word}, but {rname} records a failure for "
+                      f"{'it' if len(failed) == 1 else 'them'}: the step reported OK and nobody received {'it' if len(failed) == 1 else 'them'}.",
+                how=f"Rule: '{word}' means it arrived. Reality: {rname} says {ex}.",
+                connects=f"{sname} ↔ {rname} (shares the '{key}' column).",
+                verify=f"Search {rname} for {failed[0]}.", severity=80, files=[sname, rname],
+                investigate="Find whether anything reads the failure back into the status, and how many other items share the cause.",
+                assumption=f"An item {rname} records as failed shouldn't be marked '{word}'."))
+        if unmarked:
+            ex = ", ".join(f"{i} ({stat[i][1] or 'blank'})" for i in unmarked[:6]) + (f" and {len(unmarked) - 6} more" if len(unmarked) > 6 else "")
+            out.append(Finding("C8", DEFECT,
+                f"{len(unmarked)} item{'s' if len(unmarked) != 1 else ''} done but not marked",
+                wrong=f"{rname} records {len(unmarked)} item{'s' if len(unmarked) != 1 else ''} as done, but {sname} doesn't mark "
+                      f"{'it' if len(unmarked) == 1 else 'them'} {word}. The next pass may do {'it' if len(unmarked) == 1 else 'them'} again (a second send or post).",
+                how=f"Rule: once {rname} has a line for an item, its row says '{word}'. Reality: {ex}.",
+                connects=f"{rname} → {sname} (the status update after the step).",
+                verify=f"Search {rname} for {unmarked[0]}, then open {sname} at line {stat[unmarked[0]][0]}.",
+                severity=70, files=[rname, sname],
+                investigate="Find the write that should update the status after the step, and whether it failed or was skipped.",
+                assumption=f"An item {rname} has done should be marked '{word}' in {sname}."))
+    if out:
+        return out
+    if pairs:
+        return [Finding("C8", PASS, f"claimed vs recorded ({pairs} status table{'s' if pairs != 1 else ''} checked against {'its' if pairs == 1 else 'their'} log)")]
+    return [Finding("C8", EMPTY, "claimed vs recorded",
+                    wrong="Not measured: no log here shares ids with the items marked sent, published or delivered.")]
+
+
 def index_refs(f: Folder):
     for p in f.files:
         e = f.ext(p)
@@ -322,7 +801,12 @@ def index_refs(f: Folder):
         t = f.text(p)
         if not t:
             continue
-        refs = extract_refs(t)
+        wfs = n8n_workflows_in(t) if e == ".json" else []
+        if wfs:
+            f.n8n[p] = wfs
+            refs = n8n_refs(t, wfs)          # code inside nodes isn't a list of files: "item.json" is a variable
+        else:
+            refs = extract_refs(t)
         if refs:
             f.refs[p] = refs
             for line, r in refs:
@@ -386,6 +870,31 @@ def _merge_same_missing(found: list[Finding]) -> list[Finding]:
     return out
 
 
+EARLY_WORDS = {"planned", "plan", "idea", "ideas", "backlog", "todo", "to_do", "pending", "not_started", "proposed",
+               "tbd", "upcoming", "someday", "later", "wishlist", "not_yet"}
+
+
+def _early_lines(f: Folder, src: Path) -> dict[int, str]:
+    """Lines of a CSV/TSV whose status column says the row isn't started yet ('planned', 'idea'...).
+
+    A file named on such a row isn't expected to exist yet, so C1 doesn't call it missing."""
+    if f.ext(src) not in (".csv", ".tsv"):
+        return {}
+    t = f.text(src)
+    if not t:
+        return {}
+    try:
+        rows = list(csv.reader(io.StringIO(t), delimiter="\t" if f.ext(src) == ".tsv" else _sniff(t)))
+    except csv.Error:
+        return {}
+    if len(rows) < 2 or any("\n" in c for r in rows for c in r):
+        return {}                     # multi-line cells: line numbers wouldn't match
+    s = _status_col(rows[0])
+    if s is None:
+        return {}
+    return {i + 2: _word(r[s]) for i, r in enumerate(rows[1:]) if s < len(r) and _word(r[s]) in EARLY_WORDS}
+
+
 def _c1_each(f: Folder) -> list[Finding]:
     out = []
     n_refs = 0
@@ -400,6 +909,10 @@ def _c1_each(f: Folder) -> list[Finding]:
                 missing.append((line, ref))
             elif st == "missing_abs":
                 abs_missing.append((line, ref))
+        early = _early_lines(f, src)
+        not_yet = [(l, r) for l, r in missing + abs_missing if l in early]
+        missing = [(l, r) for l, r in missing if l not in early]
+        abs_missing = [(l, r) for l, r in abs_missing if l not in early]
         miss = missing + abs_missing
         if not miss:
             continue
@@ -425,7 +938,8 @@ def _c1_each(f: Folder) -> list[Finding]:
                       ", so whatever reads it gets nothing there.")
                    + (" Some are absolute paths that don't exist on this machine." if abs_missing else "")),
             how=(f"Rule: a file named in {'a data file' if structured else 'a document'} should exist. "
-                 f"Reality: not found next to it, at the folder root, or anywhere by name. {ex}."),
+                 f"Reality: not found next to it, at the folder root, or anywhere by name. {ex}."
+                 + (f" Not counted: {len(not_yet)} more on rows marked '{early[not_yet[0][0]]}', whose files aren't expected yet." if not_yet else "")),
             connects=(f"{f.rel(src)} → {Path(miss[0][1].replace(chr(92), '/')).name}"
                       + (f"; {f.rel(src)} is itself named in {', '.join(users)}." if users else ".")),
             verify=f"Open {f.rel(src)} at line {miss[0][0]} and look for {Path(miss[0][1].replace(chr(92), '/')).name} in the folder.",
@@ -1269,6 +1783,7 @@ def c5_dropped_rows(f: Folder, T) -> list[Finding]:
                         wrong="Not measured: fewer than two tables here share an id column, so there's no hand-off to compare.")]
     out, pairs = [], 0
     why = explained_ids(f)
+    c8_pairs = _c8_pair_paths(f)
     by_key: dict[str, list[Table]] = {}
     for t in tables:
         by_key.setdefault(t.key, []).append(t)
@@ -1277,6 +1792,8 @@ def c5_dropped_rows(f: Folder, T) -> list[Finding]:
             for j in range(i + 1, len(group)):
                 a, b = group[i], group[j]
                 if a.path == b.path or same_doc_family(a.path, b.path):
+                    continue
+                if (a.path, b.path) in c8_pairs or (b.path, a.path) in c8_pairs:
                     continue
                 if not (f.in_scope(a.path) or f.in_scope(b.path)):
                     continue
@@ -1517,7 +2034,8 @@ def build_md(f: Folder, findings: list[Finding], secs: float, opts, brief: dict 
                   "re-run with --focus <output> or on the pipeline's own subfolder.", ""]
     L += ["## What ran", ""]
     names = {"C1": "referenced files on disk", "C2": "empty or half-written files", "C3": "audio silence",
-             "C4": "steps that never finished", "C5": "rows dropped between tables", "C6": "placeholders in outputs"}
+             "C4": "steps that never finished", "C5": "rows dropped between tables", "C6": "placeholders in outputs",
+             "C7": "n8n wiring and hand-offs", "C8": "claimed vs recorded"}
     for c, nm in names.items():
         xs = [x for x in findings if x.check == c]
         if not xs:
@@ -1616,7 +2134,8 @@ def main(argv=None) -> int:
 
     findings: list[Finding] = []
     for fn in (lambda: c1_missing_refs(f), lambda: c2_empty_partial(f), lambda: c3_audio(f, opts, T),
-               lambda: c4_unfinished(f), lambda: c5_dropped_rows(f, T), lambda: c6_placeholders(f)):
+               lambda: c4_unfinished(f), lambda: c5_dropped_rows(f, T), lambda: c6_placeholders(f),
+               lambda: c7_n8n(f), lambda: c8_claimed_vs_recorded(f)):
         try:
             findings += fn()
         except Exception as ex:    # a broken check reports could_not_run, never pass

@@ -443,5 +443,168 @@ class MessyMachineTests(unittest.TestCase):
         self.assertEqual(d["scope"], "changed")
         self.assertTrue([x for x in by(d, "C6", "defect") if "café notes.md" in x["wrong"]], json.dumps(by(d, "C6")))
 
+
+def _n8n_wf(nodes, connections, name="wf"):
+    return {"name": name, "nodes": nodes, "connections": connections}
+
+
+def _node(name, typ, **params):
+    return {"name": name, "type": "n8n-nodes-base." + typ, "typeVersion": 1, "position": [0, 0], "parameters": params}
+
+
+def _wire(*names):
+    return {a: {"main": [[{"node": b, "type": "main", "index": 0}]]} for a, b in zip(names, names[1:])}
+
+
+def _lead_flow(trigger_name="Manual Trigger", wired_from="Manual Trigger", map_email=False, website=True,
+               operation="append", trigger="manualTrigger"):
+    code = "return $input.all().map(item => ({\n  ...item.json,\n  phone: item.json.phone || '',\n  email: item.json.email?.trim() || ''\n}));"
+    value = {"phone": "={{ $json.phone }}", "company": "={{ $json.title }}"}
+    if map_email:
+        value["email"] = "={{ $json.email }}"
+    schema = [{"id": k, "display": True} for k in value] + ([{"id": "website", "display": True}] if website else [])
+    nodes = [_node(trigger_name, trigger),
+             _node("Fetch", "httpRequest", url="https://example.com/api"),
+             _node("Clean Data", "code", jsCode=code),
+             _node("Save", "googleSheets", operation=operation,
+                   columns={"value": value, "schema": schema, "mappingMode": "defineBelow", "matchingColumns": []})]
+    return _n8n_wf(nodes, _wire(wired_from, "Fetch", "Clean Data", "Save"), "Lead flow")
+
+
+class N8n(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="trace_n8n_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def scan(self, wf, wrap=False):
+        (self.dir / "workflow.json").write_text(json.dumps({"workflow": {"workflow": wf}} if wrap else wf, indent=1), encoding="utf-8")
+        return run(self.dir)
+
+    def test_code_variable_is_not_a_missing_file(self):
+        d = self.scan(_lead_flow(map_email=True, website=False))
+        self.assertFalse(by(d, "C1", "defect"), json.dumps(by(d, "C1")))
+
+    def test_expression_inside_text_is_not_a_missing_file(self):
+        wf = _lead_flow(map_email=True, website=False)
+        wf["nodes"].append(_node("Note", "set", assignments={"assignments": [
+            {"name": "summary", "value": "Total: {{ $('Clean Data').item.json.count }} leads"}]}))
+        d = self.scan(wf)
+        self.assertFalse(by(d, "C1", "defect"), json.dumps(by(d, "C1")))
+
+    def test_real_file_named_in_a_parameter_is_still_checked(self):
+        wf = _lead_flow(map_email=True, website=False)
+        wf["nodes"].append(_node("Read", "readBinaryFile", filePath="data/leads_input.csv"))
+        d = self.scan(wf)
+        self.assertTrue([x for x in by(d, "C1", "defect") if "leads_input.csv" in x["how"]], json.dumps(by(d, "C1")))
+
+    def test_wire_to_missing_node(self):
+        d = self.scan(_lead_flow(wired_from="Start", map_email=True, website=False))
+        f = [x for x in by(d, "C7", "defect") if "isn't there" in x["title"]]
+        self.assertTrue(f, json.dumps(by(d, "C7")))
+        self.assertIn("'Manual Trigger' starts nothing", f[0]["wrong"])
+
+    def test_template_wrapper_is_read(self):
+        d = self.scan(_lead_flow(wired_from="Start", map_email=True, website=False), wrap=True)
+        self.assertTrue(by(d, "C7", "defect"))
+
+    def test_field_prepared_and_never_saved(self):
+        d = self.scan(_lead_flow(map_email=False, website=False))
+        f = [x for x in by(d, "C7", "question") if x["title"] == "field prepared, then never saved"]
+        self.assertTrue(f and "'email'" in f[0]["wrong"], json.dumps(by(d, "C7")))
+        self.assertNotIn("'phone'", f[0]["wrong"])
+
+    def test_field_read_by_another_node_counts_as_used(self):
+        wf = _lead_flow(map_email=False, website=False)
+        wf["nodes"].append(_node("Mail", "gmail", sendTo="={{ $json.email }}"))
+        wf["connections"]["Clean Data"]["main"][0].append({"node": "Mail", "type": "main", "index": 0})
+        d = self.scan(wf)
+        self.assertFalse([x for x in by(d, "C7") if x["title"] == "field prepared, then never saved"])
+
+    def test_nested_field_read_counts_as_used(self):
+        wf = _lead_flow(map_email=True, website=False)
+        wf["nodes"][2]["parameters"]["jsCode"] = "return items.map(i => ({ json: { metrics: { clicks: 1 } } }));"
+        wf["nodes"][3]["parameters"]["columns"]["value"] = {"Clicks": "={{ $json.metrics.clicks }}"}
+        wf["nodes"][3]["parameters"]["columns"]["schema"] = [{"id": "Clicks"}]
+        d = self.scan(wf)
+        self.assertFalse([x for x in by(d, "C7") if x["title"] == "field prepared, then never saved"], json.dumps(by(d, "C7")))
+
+    def test_column_never_filled_on_append_only(self):
+        d = self.scan(_lead_flow(map_email=True, website=True))
+        self.assertTrue([x for x in by(d, "C7", "question") if x["title"] == "column the workflow never fills" and "'website'" in x["wrong"]])
+        d = self.scan(_lead_flow(map_email=True, website=True, operation="update"))
+        self.assertFalse([x for x in by(d, "C7") if x["title"] == "column the workflow never fills"])
+
+    def test_duplicate_rows_only_for_manual_or_timed_runs(self):
+        d = self.scan(_lead_flow(map_email=True, website=False))
+        self.assertTrue([x for x in by(d, "C7", "question") if x["title"] == "re-runs add the same rows again"])
+        d = self.scan(_lead_flow(map_email=True, website=False, trigger="webhook", trigger_name="Webhook", wired_from="Webhook"))
+        self.assertFalse([x for x in by(d, "C7") if x["title"] == "re-runs add the same rows again"])
+
+    def test_clean_workflow_passes(self):
+        d = self.scan(_lead_flow(map_email=True, website=False, trigger="webhook", trigger_name="Webhook", wired_from="Webhook"))
+        self.assertTrue(by(d, "C7", "pass"), json.dumps(by(d, "C7")))
+        self.assertFalse([x for x in d["findings"] if x["status"] in ("defect", "question")])
+
+    def test_no_n8n_line_without_a_workflow(self):
+        (self.dir / "data.json").write_text(json.dumps({"nodes": [1, 2], "connections": {}}), encoding="utf-8")
+        d = run(self.dir)
+        self.assertFalse(by(d, "C7"))
+        self.assertNotIn("C7", d["_md"])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClaimedVsRecorded(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="trace_c8_"))
+        cls.bad = run(fixtures.make_sends(cls.tmp / "bad", faults=True))
+        cls.good = run(fixtures.make_sends(cls.tmp / "good", faults=False))
+        cls.nolog = run(fixtures.make_status_no_log(cls.tmp / "nl"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def titles(self, data):
+        return [x["title"] for x in by(data, "C8", "defect")]
+
+    def test_marked_with_no_record(self):
+        f = [x for x in by(self.bad, "C8", "defect") if "with no record" in x["title"]]
+        self.assertTrue(f and "B03" in f[0]["wrong"], self.titles(self.bad))
+        self.assertIn("summary/week.md", f[0]["wrong"])   # the report that repeats the claim is named
+
+    def test_marked_but_record_failed(self):
+        f = [x for x in by(self.bad, "C8", "defect") if "says failed" in x["title"]]
+        self.assertTrue(f and "B05" in f[0]["how"], self.titles(self.bad))
+
+    def test_done_but_not_marked(self):
+        f = [x for x in by(self.bad, "C8", "defect") if "not marked" in x["title"]]
+        self.assertTrue(f and "B07" in f[0]["how"], self.titles(self.bad))
+
+    def test_clean_control(self):
+        self.assertEqual(self.titles(self.good), [])
+        self.assertTrue(by(self.good, "C8", "pass"))
+        self.assertEqual(by(self.good, "C5", "defect"), [])   # a log holds only what was done: not a drop
+
+    def test_no_log_is_not_measured(self):
+        self.assertEqual(self.titles(self.nolog), [])
+        self.assertTrue(by(self.nolog, "C8", "empty"))
+
+
+class NotStartedRows(unittest.TestCase):
+    def test_idea_rows_not_flagged(self):
+        tmp = Path(tempfile.mkdtemp(prefix="trace_c1s_"))
+        try:
+            d = run(fixtures.make_episode_plan(tmp))
+            f = by(d, "C1", "defect")
+            self.assertEqual(len(f), 1, json.dumps(by(d, "C1")))
+            self.assertIn("ep03", f[0]["how"])
+            self.assertNotIn("ep04", f[0]["how"].split("Not counted")[0])
+            self.assertIn("Not counted: 2 more", f[0]["how"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
